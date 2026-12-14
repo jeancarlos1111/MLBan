@@ -33,3 +33,13 @@ bantime = 5
 findtime = 600
 action = dummy
          mlban-hook[service=smtp]
+
+[mlban-ftp]
+enabled = true
+filter =
+backend = auto
+maxretry = 1
+bantime = 5
+findtime = 600
+action = dummy
+         mlban-hook[service=ftp]

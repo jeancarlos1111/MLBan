@@ -1,6 +1,6 @@
 module Features
 
-using ..Types: LogEntry, SSHEvent, SMTPEvent, ServiceEvent, FeatureVector, RobustSignals,
+using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent, FeatureVector, RobustSignals,
                NUM_FEATURES, ZERO_ROBUST
 using ..Config: WindowsConfig
 
@@ -23,6 +23,14 @@ const SMTP_CODE_TEMP_4XX  = Int16(4)
 const SMTP_CODE_PREAUTH   = Int16(5)
 const SMTP_CODE_PROTO_ERR = Int16(6)
 const SMTP_CODE_TIMEOUT   = Int16(7)
+
+# FTP compact event codes
+const FTP_CODE_LOGIN_OK   = Int16(1)
+const FTP_CODE_AUTH_FAIL  = Int16(2)
+const FTP_CODE_INVALID_U  = Int16(3)
+const FTP_CODE_PREAUTH    = Int16(4)
+const FTP_CODE_PROTO_ABUSE = Int16(5)
+const FTP_CODE_TIMEOUT    = Int16(6)
 
 """
 Concrete `isbits` event record shared across HTTP, SSH, and SMTP ring buffers
@@ -202,6 +210,34 @@ end
     return (entry.ip, ev, c == SMTP_CODE_AUTH_OK)
 end
 
+@inline function _ftp_kind_code(k::Symbol)::Int16
+    k === :login_ok && return FTP_CODE_LOGIN_OK
+    k === :auth_fail && return FTP_CODE_AUTH_FAIL
+    k === :invalid_user && return FTP_CODE_INVALID_U
+    k === :preauth_disconnect && return FTP_CODE_PREAUTH
+    k === :proto_abuse && return FTP_CODE_PROTO_ABUSE
+    k === :timeout && return FTP_CODE_TIMEOUT
+    return FTP_CODE_AUTH_FAIL
+end
+
+@inline function _to_compact(entry::FTPEvent)::Tuple{String,CompactEvent,Bool}
+    c = _ftp_kind_code(entry.kind)
+    daemon_id = entry.daemon === :proftpd ? UInt64(2) : (entry.daemon === :pureftpd ? UInt64(3) : UInt64(1))
+    sec_h = entry.src_port > 0 ? UInt64(entry.src_port) : daemon_id
+    ev = CompactEvent(
+        entry.timestamp,
+        entry.user_hash,
+        sec_h,
+        entry.src_port,
+        Int64(0),
+        0.0f0,
+        c,
+        entry.is_priv_or_anon,
+        entry.has_user,
+    )
+    return (entry.ip, ev, c == FTP_CODE_LOGIN_OK)
+end
+
 @inline function event_is_bad(entry::LogEntry)::Bool
     return entry.status >= 400 || entry.request_time_ms >= 5000.0f0
 end
@@ -214,9 +250,14 @@ end
     return entry.kind !== :auth_ok
 end
 
+@inline function event_is_bad(entry::FTPEvent)::Bool
+    return entry.kind !== :login_ok
+end
+
 @inline event_target_hash(entry::LogEntry)::UInt64 = hash(entry.path)
 @inline event_target_hash(entry::SSHEvent)::UInt64 = entry.user_hash
 @inline event_target_hash(entry::SMTPEvent)::UInt64 = entry.account_hash
+@inline event_target_hash(entry::FTPEvent)::UInt64 = entry.user_hash
 
 """
 Ingest a parsed `ServiceEvent` (`LogEntry`, `SSHEvent`, or `SMTPEvent`).
@@ -722,6 +763,148 @@ function _extract_smtp_features_all(store::SlidingWindowStore, w::IPWindow, now_
     return (fv, rs)
 end
 
+function _extract_ftp_features_all(store::SlidingWindowStore, w::IPWindow, now_ts::Float64)::Tuple{Union{FeatureVector,Nothing},RobustSignals}
+    short_cut = now_ts - store.cfg.short_window_sec
+    med_cut = now_ts - store.cfg.medium_window_sec
+    long_cut = now_ts - store.cfg.long_window_sec
+
+    n_short = 0
+    n_med = 0
+    n_login_ok = 0
+    n_auth_fail = 0
+    n_invalid_u = 0
+    n_preauth = 0
+    n_proto_abuse = 0
+    n_timeout = 0
+    n_priv_bad = 0
+    n_bad_user_events = 0
+
+    n_long = 0
+    n_ok_long = 0
+    n_fails_long = 0
+    n_inv_abuse_long = 0
+    failed_users_long = Set{UInt64}()
+    sec_long = Set{UInt64}()
+    sub_tot = Dict{Int64,Int}()
+    sub_bad = Dict{Int64,Int}()
+
+    failed_users = Dict{UInt64,Int}()
+    sec_set = Set{UInt64}()
+    ts_list = Float64[]
+    sizehint!(ts_list, min(w.count, 128))
+
+    cap = length(w.events)
+    start_idx = w.count < cap ? 1 : w.head
+    for k in 0:(w.count - 1)
+        idx = mod1(start_idx + k, cap)
+        ev = w.events[idx]
+        ev.timestamp < long_cut && continue
+
+        n_long += 1
+        c = ev.code
+        is_bad = (c != FTP_CODE_LOGIN_OK)
+        if !is_bad
+            n_ok_long += 1
+        else
+            n_fails_long += 1
+            (c == FTP_CODE_INVALID_U || c == FTP_CODE_PROTO_ABUSE) && (n_inv_abuse_long += 1)
+            ev.flag_b && push!(failed_users_long, ev.primary_hash)
+        end
+        ev.secondary_hash != 0 && push!(sec_long, ev.secondary_hash)
+        bk = floor(Int64, ev.timestamp / 30.0)
+        sub_tot[bk] = get(sub_tot, bk, 0) + 1
+        is_bad && (sub_bad[bk] = get(sub_bad, bk, 0) + 1)
+
+        ev.timestamp < med_cut && continue
+        n_med += 1
+        ev.timestamp >= short_cut && (n_short += 1)
+
+        if c == FTP_CODE_LOGIN_OK
+            n_login_ok += 1
+        else
+            c == FTP_CODE_AUTH_FAIL   && (n_auth_fail += 1)
+            c == FTP_CODE_INVALID_U   && (n_invalid_u += 1)
+            c == FTP_CODE_PREAUTH     && (n_preauth += 1)
+            c == FTP_CODE_PROTO_ABUSE && (n_proto_abuse += 1)
+            c == FTP_CODE_TIMEOUT     && (n_timeout += 1)
+            ev.flag_a && (n_priv_bad += 1)
+            if ev.flag_b
+                n_bad_user_events += 1
+                failed_users[ev.primary_hash] = get(failed_users, ev.primary_hash, 0) + 1
+            end
+        end
+        ev.secondary_hash != 0 && push!(sec_set, ev.secondary_hash)
+        push!(ts_list, ev.timestamp)
+    end
+
+    n_long < 2 && return (nothing, ZERO_ROBUST)
+
+    worst_sub = 0.0f0
+    for (bk, tot) in sub_tot
+        tot >= 2 || continue
+        r = Float32(get(sub_bad, bk, 0) / tot)
+        r > worst_sub && (worst_sub = r)
+    end
+    long_mins = max(store.cfg.long_window_sec / 60.0, 1.0)
+    rs::RobustSignals = (
+        Float32(n_fails_long),
+        Float32(length(failed_users_long)),
+        Float32(n_inv_abuse_long),
+        worst_sub,
+        Float32(n_fails_long / long_mins),
+        Float32(n_ok_long),
+        Float32((n_fails_long + 1.0) / (n_long + 4.0)),
+        Float32(length(sec_long)),
+    )
+
+    if n_med < 2
+        fv_slow = (
+            0.0f0, Float32(n_long / max(store.cfg.long_window_sec, 1.0)), 1.0f0, 0.0f0,
+            Float32(n_fails_long / n_long), Float32(n_inv_abuse_long / n_long),
+            length(failed_users_long) >= 2 ? Float32(length(failed_users_long) / n_long) : 0.0f0,
+            0.0f0, 0.0f0, 0.0f0, 0.0f0,
+            (n_ok_long == 0 && n_fails_long >= 2) ? 1.0f0 : 0.0f0,
+            Float32(store.cfg.medium_window_sec * 1000.0), 0.5f0, 0.0f0, Float32(log1p(length(sec_long))),
+        )
+        return (fv_slow, rs)
+    end
+
+    inv_n = 1.0 / n_med
+
+    rate_short = Float32(n_short / max(store.cfg.short_window_sec, 1.0))
+    rate_med = Float32(n_med / max(store.cfg.medium_window_sec, 1.0))
+    burst_ratio = Float32(rate_short / max(rate_med, 0.002f0))
+    global_rate = max(store.global_baseline.recent_rate, store.global_baseline.ewma_rate, 0.02)
+    ip_vs_global = Float32(rate_short / global_rate)
+
+    n_suspicious = n_med - n_login_ok
+    total_auth_fails = n_auth_fail + n_invalid_u
+    uniq_u_ratio = length(failed_users) >= 2 ? Float32(length(failed_users) / n_med) : 0.0f0
+    u_entropy = _shannon_entropy(failed_users, n_bad_user_events)
+    zero_success = (n_login_ok == 0 && n_suspicious >= 2) ? 1.0f0 : 0.0f0
+    iat_mean, iat_cv = _compute_iat_stats!(ts_list)
+
+    fv = (
+        rate_short,
+        rate_med,
+        burst_ratio,
+        ip_vs_global,
+        Float32(total_auth_fails * inv_n),
+        Float32(n_invalid_u * inv_n),
+        uniq_u_ratio,
+        u_entropy,
+        Float32(n_priv_bad * inv_n),
+        Float32(n_preauth * inv_n),
+        Float32(n_proto_abuse * inv_n),
+        zero_success,
+        iat_mean,
+        iat_cv,
+        Float32(n_timeout * inv_n),
+        Float32(log1p(length(sec_set))),
+    )
+    return (fv, rs)
+end
+
 """
 Compute both the 16-d `FeatureVector` and 8-d `RobustSignals` in a single pass.
 """
@@ -733,6 +916,8 @@ function extract_all(store::SlidingWindowStore, ip::AbstractString, now_ts::Floa
         return _extract_ssh_features_all(store, w, now_ts)
     elseif store.service === :smtp
         return _extract_smtp_features_all(store, w, now_ts)
+    elseif store.service === :ftp
+        return _extract_ftp_features_all(store, w, now_ts)
     else
         return _extract_http_features_all(store, w, now_ts)
     end
