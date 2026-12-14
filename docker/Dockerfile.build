@@ -9,7 +9,7 @@
 # Export release tarball + SHA256SUMS to ./dist:
 #   docker build -f docker/Dockerfile.build --target export --output type=local,dest=./dist .
 
-ARG MLBAN_VERSION=0.1.0
+ARG MLBAN_VERSION=0.2.0
 ARG CPU_TARGET=generic
 
 FROM julia:1.11-bookworm AS builder
@@ -114,11 +114,21 @@ JULIA_NUM_THREADS=auto /usr/local/bin/mlband --config /tmp/smoke.toml >/tmp/mlba
 DPID=$!
 for _ in $(seq 1 80); do [ -S /tmp/mlban.sock ] && break; sleep 0.25; done
 test -S /tmp/mlban.sock || { cat /tmp/mlband.log; exit 1; }
-/usr/local/bin/mlban --socket /tmp/mlban.sock ping | tee /dev/stderr | grep -qE '"pong":[[:space:]]*true'
-/usr/local/bin/mlban --socket /tmp/mlban.sock status | tee /dev/stderr | grep -qE '"ok":[[:space:]]*true'
-/usr/local/bin/mlban --socket /tmp/mlban.sock metrics --raw | grep -q 'mlban_up 1'
-curl -fsS http://127.0.0.1:9108/healthz | tee /dev/stderr | grep -qE '"ok":[[:space:]]*true'
-curl -fsS http://127.0.0.1:9108/metrics | grep -q 'mlban_up 1'
+PING_OUT="$(/usr/local/bin/mlban --socket /tmp/mlban.sock ping)"
+echo "${PING_OUT}" >&2
+grep -qE '"pong":[[:space:]]*true' <<< "${PING_OUT}"
+STATUS_OUT="$(/usr/local/bin/mlban --socket /tmp/mlban.sock status)"
+echo "${STATUS_OUT}" >&2
+grep -qE '"ok":[[:space:]]*true' <<< "${STATUS_OUT}"
+EXPLAIN_OUT="$(/usr/local/bin/mlban --socket /tmp/mlban.sock explain 203.0.113.1 --json)"
+grep -qE '"ok":[[:space:]]*true' <<< "${EXPLAIN_OUT}"
+METRICS_CLI="$(/usr/local/bin/mlban --socket /tmp/mlban.sock metrics --raw)"
+grep -q 'mlban_up 1' <<< "${METRICS_CLI}"
+HEALTH_OUT="$(curl -fsS http://127.0.0.1:9108/healthz)"
+echo "${HEALTH_OUT}" >&2
+grep -qE '"ok":[[:space:]]*true' <<< "${HEALTH_OUT}"
+METRICS_HTTP="$(curl -fsS http://127.0.0.1:9108/metrics)"
+grep -q 'mlban_up 1' <<< "${METRICS_HTTP}"
 kill "${DPID}" && wait "${DPID}" || true
 echo "STANDALONE BINARY SMOKE TEST PASSED (ZERO JULIA)"
 SCRIPT
