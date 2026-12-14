@@ -4,9 +4,28 @@ set -euo pipefail
 echo "=== [1/4] Running Julia Multi-Service Unit Tests, Behavior Regressions & Latency Benchmark ==="
 MLBAN_BENCH=1 julia --project=/tmp/mlban-test-env /app/test/runtests.jl
 
-echo "=== [2/4] Starting Nginx & fail2ban (mlban-http, mlban-ssh, mlban-smtp) ==="
-rm -f /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /tmp/mlban.sock /tmp/mlban_e2e.sqlite
-touch /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log
+echo "=== [2/4] Starting Nginx & fail2ban (mlban-http, mlban-ssh, mlban-smtp, mlban-ftp) ==="
+rm -f /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /var/log/vsftpd.log /tmp/mlban.sock /tmp/mlban_e2e.sqlite /tmp/mlban_e2e_feed.txt /tmp/mlban_webhooks.jsonl
+touch /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /var/log/vsftpd.log
+printf "# E2E Threat Intel Feed\n203.0.113.250/32 ; known-e2e-bot\n" > /tmp/mlban_e2e_feed.txt
+
+python3 - <<'PY' &
+import http.server, json
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(ln).decode("utf-8", errors="replace")
+        with open("/tmp/mlban_webhooks.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(body + "\n")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ok")
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", 19109), H).serve_forever()
+PY
+WEBHOOK_PID=$!
+
 nginx
 fail2ban-server -b -s /var/run/fail2ban/fail2ban.sock -p /var/run/fail2ban/fail2ban.pid -x
 
@@ -19,11 +38,12 @@ done
 fail2ban-client status mlban-http
 fail2ban-client status mlban-ssh
 fail2ban-client status mlban-smtp
+fail2ban-client status mlban-ftp
 
 echo "=== [3/4] Starting MLBan Multi-Service Daemon & Verifying Zero-JIT CLI ==="
 /app/bin/mlband --config /app/docker/mlban.docker.toml >/tmp/mlband.log 2>&1 &
 DAEMON_PID=$!
-trap 'kill ${DAEMON_PID} 2>/dev/null || true; fail2ban-client stop 2>/dev/null || true; nginx -s stop 2>/dev/null || true' EXIT
+trap 'kill ${DAEMON_PID} ${WEBHOOK_PID} 2>/dev/null || true; fail2ban-client stop 2>/dev/null || true; nginx -s stop 2>/dev/null || true' EXIT
 
 for _ in $(seq 1 120); do
     if [[ -S /tmp/mlban.sock ]]; then
@@ -91,33 +111,38 @@ for round_idx in range(14):
 
 ssh_warm = []
 smtp_warm = []
+ftp_warm = []
 for ip_i in range(1, 13):
     for k in range(6):
         ts = iso_now(-30 + k * 2)
         ssh_warm.append(f"{ts} srv sshd[100]: Accepted publickey for dev{ip_i} from 198.51.101.{ip_i} port {50000+k} ssh2")
         smtp_warm.append(f"{ts} mx dovecot[200]: imap-login: Login: user=<u{ip_i}@example.com>, method=PLAIN, rip=198.51.102.{ip_i}, lip=10.0.0.1")
+        ftp_warm.append(f'{ts} ftp vsftpd[250]: [user{ip_i}] OK LOGIN: Client "::ffff:198.51.103.{ip_i}"')
 append_lines("/var/log/auth.log", ssh_warm)
 append_lines("/var/log/mail.log", smtp_warm)
+append_lines("/var/log/vsftpd.log", ftp_warm)
 
 wait_until(
-    lambda: all(mlban("status")["services"][s]["engine_mode"] != "warming_up" for s in ("http", "ssh", "smtp")),
+    lambda: all(mlban("status")["services"][s]["engine_mode"] != "warming_up" for s in ("http", "ssh", "smtp", "ftp")),
     timeout=10.0,
-    msg="Not all 3 services finished warmup",
+    msg="Not all 4 services finished warmup",
 )
 
 st = mlban("status")
 print("After multi-service warmup:", json.dumps(st, indent=2))
 assert st["total_bans"] == 0 and st["active_bans"] == 0, f"Benign warmup caused false positives: {st}"
-for jail in ("mlban-http", "mlban-ssh", "mlban-smtp"):
+for jail in ("mlban-http", "mlban-ssh", "mlban-smtp", "mlban-ftp"):
     assert f2b_banned_ips(jail) == [], f"Unexpected ban in {jail} after warmup"
 
-# 2. Launch 3 protocol-specific attacks from 3 distinct IPs:
+# 2. Launch 4 protocol-specific attacks from 4 distinct IPs:
 #    - HTTP L7 404 cache-busting flood: 203.0.113.66 -> mlban-http
 #    - SSH password spraying:           203.0.113.67 -> mlban-ssh
 #    - SMTP SASL + 550 harvesting:      203.0.113.68 -> mlban-smtp
+#    - FTP password spraying:           203.0.113.69 -> mlban-ftp
 http_atk = "203.0.113.66"
 ssh_atk  = "203.0.113.67"
 smtp_atk = "203.0.113.68"
+ftp_atk  = "203.0.113.69"
 
 for i in range(60):
     hit_http(http_atk, f"/missing?rnd={i}&payload={'a'*40}", ua="")
@@ -133,16 +158,43 @@ append_lines("/var/log/mail.log", [
     f"{ts_now} mx postfix/smtpd[400]: NOQUEUE: reject: RCPT from bot[{smtp_atk}]: 550 5.1.1 <{a}@example.com>: User unknown; to=<{a}@example.com>"
     for i, a in enumerate(["info", "admin", "ceo", "sales", "hr", "billing", "support", "it"])
 ])
+append_lines("/var/log/vsftpd.log", [
+    f'{ts_now} ftp vsftpd[500]: [{u}] FAIL LOGIN: Client "::ffff:{ftp_atk}"'
+    for u in ["root", "admin", "ftp", "anonymous", "backup", "deploy", "www", "test"]
+])
 
 wait_until(lambda: http_atk in f2b_banned_ips("mlban-http"), timeout=8.0, msg="HTTP attacker not in mlban-http")
 wait_until(lambda: ssh_atk  in f2b_banned_ips("mlban-ssh"),  timeout=8.0, msg="SSH attacker not in mlban-ssh")
 wait_until(lambda: smtp_atk in f2b_banned_ips("mlban-smtp"), timeout=8.0, msg="SMTP attacker not in mlban-smtp")
+wait_until(lambda: ftp_atk  in f2b_banned_ips("mlban-ftp"),  timeout=8.0, msg="FTP attacker not in mlban-ftp")
 
 # Verify strict jail isolation: each attacker is ONLY in its own service's jail!
 assert f2b_banned_ips("mlban-http") == [http_atk]
 assert f2b_banned_ips("mlban-ssh")  == [ssh_atk]
 assert f2b_banned_ips("mlban-smtp") == [smtp_atk]
-print("Confirmed all 3 protocol attackers isolated in mlban-http, mlban-ssh, and mlban-smtp!")
+assert f2b_banned_ips("mlban-ftp")  == [ftp_atk]
+print("Confirmed all 4 protocol attackers isolated in mlban-http, mlban-ssh, mlban-smtp, and mlban-ftp!")
+
+# 2b. Verify `mlban explain <IP>` (human-readable & JSON) + Threat Intel instant ban + Webhook delivery
+exp_json = mlban("explain", ftp_atk, "--service", "ftp", "--json")
+assert exp_json["ok"] and exp_json["ip"] == ftp_atk
+assert exp_json["services"]["ftp"]["actuator"]["currently_banned"] is True
+assert len(exp_json["services"]["ftp"]["history"]["decisions"]) >= 1
+exp_txt = subprocess.check_output(["/app/bin/mlban", "explain", ftp_atk, "--service", "ftp"], text=True)
+assert "MLBan Forensic Explain:" in exp_txt and "Service: FTP" in exp_txt
+
+ti_ip = "203.0.113.250"
+append_lines("/var/log/vsftpd.log", [f'{iso_now()} ftp vsftpd[501]: [root] FAIL LOGIN: Client "{ti_ip}"'])
+wait_until(lambda: ti_ip in f2b_banned_ips("mlban-ftp"), timeout=6.0, msg="Threat Intel IP not banned on first bad FTP event")
+
+alert_res = mlban("alert-test")
+assert alert_res["ok"] is True
+wait_until(
+    lambda: open("/tmp/mlban_webhooks.jsonl").read().count("\n") >= 3 if __import__("os").path.exists("/tmp/mlban_webhooks.jsonl") else False,
+    timeout=6.0,
+    msg="Expected webhook alerts not received",
+)
+print("Confirmed `mlban explain`, Threat Intel instant ban, and live Webhook alerts OK!")
 
 # 3. H2 exact dedup on SSH unban via CLI (`mlban unban 203.0.113.67 --service ssh`)
 ub_ssh = mlban("unban", ssh_atk, "--service", "ssh")

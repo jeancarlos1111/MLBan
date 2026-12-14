@@ -5,7 +5,7 @@ using Random
 using Serialization
 using SHA
 using ..Types: FeatureVector, RobustSignals, SubnetSignals, ZERO_ROBUST, ZERO_SUBNET,
-               Decision, ModelMetrics, NUM_FEATURES
+               IPIntelContext, EMPTY_INTEL, Decision, ModelMetrics, NUM_FEATURES, feature_names_for
 using ..Config: MLConfig, EnsembleConfig, default_ensemble_config
 using ..TrainingBuffer: BoundedTrainingBuffer, offer!, buffer_snapshot, buffer_stats, clear_buffer!
 import ..TrainingBuffer: purge_ip!
@@ -14,7 +14,7 @@ using ..SupervisedModel: SupervisedDetector, fit_supervised, predict_attack_prob
 using ..RobustDetector: score_robust, robust_reason
 using ..SubnetDetector: score_subnet, subnet_reason
 
-export HybridDetector, evaluate_ip!, fit_cold_start!, retrain_hybrid!, save_engine, load_engine!,
+export HybridDetector, evaluate_ip!, inspect_ip, fit_cold_start!, retrain_hybrid!, save_engine, load_engine!,
        engine_mode, purge_ip!, normal_buffer_stats
 
 const MODEL_MAGIC = Vector{UInt8}(codeunits("MLBN1"))
@@ -92,6 +92,13 @@ cannot poison the initial Isolation Forest.
         (fv[10] >= 0.85f0 && fv[12] >= 0.5f0) && return true
         (fv[11] >= 0.50f0 || fv[15] >= 0.50f0) && return true
         return false
+    elseif service === :ftp
+        # Slots: 5=auth_fail_ratio, 6=invalid_user_ratio, 10=preauth_disconnect, 11=proto_abuse, 12=zero_success_flag, 15=timeout
+        (fv[6] >= 0.80f0) && return true
+        (fv[5] >= 0.85f0 && fv[12] >= 0.5f0) && return true
+        (fv[10] >= 0.85f0 && fv[12] >= 0.5f0) && return true
+        (fv[11] >= 0.50f0 || fv[15] >= 0.50f0) && return true
+        return false
     else
         # HTTP
         (fv[5] >= 0.90f0 || fv[6] >= 0.80f0) && return true
@@ -123,6 +130,15 @@ function _synthetic_attack_canaries(service::Symbol)::Vector{FeatureVector}
             (1.5f0, 0.8f0, 2.5f0, 0.7f0, 0.0f0, 0.95f0, 0.95f0, 3.0f0, 0.0f0, 0.1f0, 0.0f0, 1.0f0, 100.0f0, 0.10f0, 0.0f0, 0.0f0),
             # Protocol abuse + preauth disconnect
             (1.2f0, 0.6f0, 2.0f0, 0.6f0, 0.2f0, 0.2f0, 0.5f0, 1.2f0, 0.1f0, 0.85f0, 0.80f0, 1.0f0, 120.0f0, 0.10f0, 0.5f0, 1.0f0),
+        ]
+    elseif service === :ftp
+        return FeatureVector[
+            # FTP credential stuffing / password spraying
+            (1.5f0, 0.8f0, 2.5f0, 0.7f0, 0.95f0, 0.80f0, 0.90f0, 2.8f0, 0.5f0, 0.1f0, 0.1f0, 1.0f0, 80.0f0, 0.08f0, 0.0f0, 1.0f0),
+            # FTP protocol abuse / bounce / traversal burst
+            (1.2f0, 0.6f0, 2.0f0, 0.6f0, 0.3f0, 0.2f0, 0.4f0, 1.0f0, 0.2f0, 0.2f0, 0.90f0, 1.0f0, 100.0f0, 0.10f0, 0.0f0, 1.0f0),
+            # FTP preauth / timeout flood
+            (1.0f0, 0.5f0, 1.8f0, 0.5f0, 0.2f0, 0.0f0, 0.2f0, 0.5f0, 0.0f0, 0.85f0, 0.0f0, 1.0f0, 900.0f0, 0.08f0, 0.85f0, 1.0f0),
         ]
     else
         return FeatureVector[
@@ -404,12 +420,22 @@ function evaluate_ip!(
     flash_crowd::Bool=false,
     robust::RobustSignals=ZERO_ROBUST,
     subnet::SubnetSignals=ZERO_SUBNET,
+    intel::IPIntelContext=EMPTY_INTEL,
 )::Decision
+    feeds_str = isempty(intel.feeds) ? "" : join(intel.feeds, ",")
     lock(det.lock) do
+        # Direct policy ban from Threat Intel or GeoIP (when configured)
+        if intel.force_ban && intel.policy_member !== :none
+            det.bans_by_member[intel.policy_member] = get(det.bans_by_member, intel.policy_member, 0) + 1
+            purge_ip!(det.normal_buf, ip)
+            reason = "member=$(intel.policy_member): $(intel.policy_reason)"
+            return Decision(det.service, String(ip), now_ts, 1.0f0, NaN32, 1.0f0, det.cfg.ban_threshold, :ban, reason, fv, robust, intel.policy_member, intel.country, intel.asn, feeds_str)
+        end
+
         if det.if_model === nothing
             if _is_obvious_warmup_outlier(fv, det.service)
                 det.warmup_rejected += 1
-                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up_outlier_skipped", fv, robust, :warmup)
+                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up_outlier_skipped", fv, robust, :warmup, intel.country, intel.asn, feeds_str)
             end
             offer!(det.warmup_buffer, ip, fv)
             if length(det.warmup_buffer) >= det.cfg.warmup_samples
@@ -427,7 +453,7 @@ function evaluate_ip!(
                 det.last_metrics = ModelMetrics(det.service, now_ts, :cold_start, length(snap), 0, 0, 0.0f0, 0.0f0)
                 clear_buffer!(det.warmup_buffer)
             else
-                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up", fv, robust, :warmup)
+                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up", fv, robust, :warmup, intel.country, intel.asn, feeds_str)
             end
         end
 
@@ -435,10 +461,10 @@ function evaluate_ip!(
         s_if = anomaly_score(if_m, fv)
         ens = det.ens_cfg
 
-        # Office-NAT / authenticated-session guard for SSH & SMTP (hardened against E5 NAT abuse):
+        # Office-NAT / authenticated-session guard for SSH, SMTP & FTP (hardened against E5 NAT abuse):
         # Only dampen when verified logins exist AND absolute failure volume stays within nat_guard_max_fails
         # and distinct failed accounts <= 2.
-        if (det.service === :ssh || det.service === :smtp) && fv[12] < 0.5f0
+        if (det.service === :ssh || det.service === :smtp || det.service === :ftp) && fv[12] < 0.5f0
             bad_ratio_sum = fv[5] + fv[6] + fv[10] + fv[11] + fv[15]
             nat_abs_ok = !ens.enabled || (robust[2] <= 2.0f0 && robust[1] <= Float32(ens.nat_guard_max_fails))
             if bad_ratio_sum < 0.50f0 && nat_abs_ok
@@ -453,6 +479,10 @@ function evaluate_ip!(
             s_comb = (1.0f0 - det.alpha) * s_if + det.alpha * s_sup
             # Bounded supervised veto (E6): EvoTrees can suppress moderate-IF FPs but cannot erase an extreme IF score
             s_hybrid = ens.enabled ? max(s_comb, s_if - ens.max_sup_suppression) : s_comb
+        end
+
+        if intel.score_boost > 0.0f0
+            s_hybrid = clamp(s_hybrid + intel.score_boost, 0.0f0, 1.0f0)
         end
 
         threshold = det.cfg.ban_threshold
@@ -478,7 +508,7 @@ function evaluate_ip!(
         is_ban = hit_hybrid || hit_robust || hit_subnet || hit_vote
 
         # Strict anti-poisoning admission: only clearly normal non-flash-crowd traffic enters the bounded buffer
-        if !is_ban && s_final < det.cfg.poison_admit_score && !flash_crowd
+        if !is_ban && s_final < det.cfg.poison_admit_score && !flash_crowd && intel.score_boost == 0.0f0
             offer!(det.normal_buf, ip, fv)
         end
 
@@ -496,13 +526,181 @@ function evaluate_ip!(
             end
             det.bans_by_member[member] = get(det.bans_by_member, member, 0) + 1
             reason = ens.enabled ? "member=$(member): $(detail)" : detail
+            if intel.score_boost > 0.0f0 && !isempty(intel.policy_reason)
+                reason *= " ($(intel.policy_reason))"
+            end
             if flash_crowd
                 reason *= " (flash_crowd_guard)"
             end
-            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :ban, reason, fv, robust, member)
+            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :ban, reason, fv, robust, member, intel.country, intel.asn, feeds_str)
         else
-            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :allow, "normal", fv, robust, :allow)
+            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :allow, "normal", fv, robust, :allow, intel.country, intel.asn, feeds_str)
         end
+    end
+end
+
+"""
+Pure read-only forensic inspection of `ip` against the current `HybridDetector` state.
+Never mutates `warmup_buffer`, `normal_buf`, or `bans_by_member`.
+Used by `mlban explain <IP>`.
+"""
+function inspect_ip(
+    det::HybridDetector,
+    ip::AbstractString,
+    fv::FeatureVector;
+    flash_crowd::Bool=false,
+    robust::RobustSignals=ZERO_ROBUST,
+    subnet::SubnetSignals=ZERO_SUBNET,
+    intel::IPIntelContext=EMPTY_INTEL,
+)::Dict{String,Any}
+    lock(det.lock) do
+        names = feature_names_for(det.service)
+        mode = det.if_model === nothing ? :warming_up : (det.sup_model === nothing ? :cold_start : :hybrid)
+        ens = det.ens_cfg
+
+        if det.if_model === nothing
+            feats_list = [Dict{String,Any}(
+                "name" => String(names[j]),
+                "value" => round(Float64(fv[j]); digits=4),
+                "median" => nothing,
+                "envelope_min" => nothing,
+                "envelope_max" => nothing,
+                "z_score" => nothing,
+                "status" => "warming_up",
+            ) for j in 1:NUM_FEATURES]
+            return Dict{String,Any}(
+                "engine_mode" => String(mode),
+                "warmup_progress" => "$(length(det.warmup_buffer))/$(det.cfg.warmup_samples)",
+                "would_action" => intel.force_ban ? "ban" : "allow",
+                "winning_member" => intel.force_ban ? String(intel.policy_member) : "warmup",
+                "scores" => Dict{String,Any}(
+                    "if" => nothing,
+                    "supervised" => nothing,
+                    "hybrid" => nothing,
+                    "robust" => ens.enabled ? round(Float64(score_robust(robust, det.service, ens)); digits=4) : 0.0,
+                    "subnet" => ens.enabled ? round(Float64(score_subnet(subnet, robust, det.service, ens)); digits=4) : 0.0,
+                    "intel_boost" => round(Float64(intel.score_boost); digits=4),
+                    "final" => intel.force_ban ? 1.0 : 0.0,
+                    "threshold" => round(Float64(det.cfg.ban_threshold); digits=4),
+                    "alpha" => Float64(det.alpha),
+                ),
+                "top_features" => String[],
+                "features" => feats_list,
+            )
+        end
+
+        if_m = det.if_model::IsolationForestModel
+        s_if_raw = anomaly_score(if_m, fv)
+        s_if = s_if_raw
+        nat_dampened = false
+        if (det.service === :ssh || det.service === :smtp || det.service === :ftp) && fv[12] < 0.5f0
+            bad_ratio_sum = fv[5] + fv[6] + fv[10] + fv[11] + fv[15]
+            nat_abs_ok = !ens.enabled || (robust[2] <= 2.0f0 && robust[1] <= Float32(ens.nat_guard_max_fails))
+            if bad_ratio_sum < 0.50f0 && nat_abs_ok
+                s_if *= 0.55f0
+                nat_dampened = true
+            end
+        end
+
+        s_sup = NaN32
+        s_hybrid = s_if
+        if det.sup_model !== nothing
+            s_sup = predict_attack_prob(det.sup_model::SupervisedDetector, fv, det.pred_buf)
+            s_comb = (1.0f0 - det.alpha) * s_if + det.alpha * s_sup
+            s_hybrid = ens.enabled ? max(s_comb, s_if - ens.max_sup_suppression) : s_comb
+        end
+        if intel.score_boost > 0.0f0
+            s_hybrid = clamp(s_hybrid + intel.score_boost, 0.0f0, 1.0f0)
+        end
+
+        threshold = det.cfg.ban_threshold
+        if flash_crowd
+            is_healthy_visitor = (fv[4] < 0.15f0) && (fv[5] < 0.20f0) && (fv[6] < 0.10f0) && (fv[15] < 0.10f0)
+            threshold = is_healthy_visitor ? 0.995f0 : min(0.99f0, det.cfg.ban_threshold + det.cfg.flash_crowd_threshold_boost)
+        elseif ens.enabled && ens.threshold_jitter > 0.0f0
+            h = hash(ip, det.jitter_salt)
+            u = Float32((h & UInt64(0xffff)) / 65535.0) * 2.0f0 - 1.0f0
+            threshold = clamp(threshold + u * ens.threshold_jitter, 0.50f0, 0.99f0)
+        end
+
+        s_robust = ens.enabled ? score_robust(robust, det.service, ens) : 0.0f0
+        s_subnet = ens.enabled ? score_subnet(subnet, robust, det.service, ens) : 0.0f0
+        s_final = intel.force_ban ? 1.0f0 : max(s_hybrid, s_robust, s_subnet)
+
+        hit_hybrid = s_hybrid >= threshold
+        hit_robust = ens.enabled && (s_robust >= ens.robust_threshold)
+        hit_subnet = ens.enabled && (s_subnet >= ens.subnet_threshold)
+        votes = ens.enabled ? (Int(s_hybrid >= ens.vote_threshold) + Int(s_robust >= ens.vote_threshold) + Int(s_subnet >= ens.vote_threshold)) : 0
+        hit_vote = ens.enabled && (votes >= ens.vote_k)
+        is_ban = intel.force_ban || hit_hybrid || hit_robust || hit_subnet || hit_vote
+
+        member = if intel.force_ban
+            intel.policy_member
+        elseif hit_hybrid
+            :hybrid
+        elseif hit_robust
+            :robust
+        elseif hit_subnet
+            :subnet
+        elseif hit_vote
+            :vote
+        else
+            :allow
+        end
+
+        floors = scale_floors_for(det.service)
+        is_http = det.service === :http
+        feats_list = Vector{Dict{String,Any}}(undef, NUM_FEATURES)
+        z_scores = Vector{Float64}(undef, NUM_FEATURES)
+        for j in 1:NUM_FEATURES
+            v = fv[j]
+            mn = if_m.feature_mins[j]
+            mx = if_m.feature_maxs[j]
+            med = if_m.feature_medians[j]
+            scale = max(if_m.feature_stds[j], floors[j])
+            z = Float64((v - med) / scale)
+            z_scores[j] = ((j == 13 || j == 14) && v >= med) ? 0.0 : abs(z)
+            out_hi = (v > mx && j != 13 && j != 14 && j != 16)
+            out_lo = (v < mn && (j == 14 || (is_http && j == 16)))
+            status = (out_hi || out_lo) ? "out_of_envelope" : (z_scores[j] >= 1.5 ? "elevated" : "ok")
+            feats_list[j] = Dict{String,Any}(
+                "name" => String(names[j]),
+                "value" => round(Float64(v); digits=4),
+                "median" => round(Float64(med); digits=4),
+                "envelope_min" => round(Float64(mn); digits=4),
+                "envelope_max" => round(Float64(mx); digits=4),
+                "z_score" => round(z; digits=2),
+                "status" => status,
+            )
+        end
+        perm = sortperm(z_scores; rev=true)
+        top_feats = String["$(names[idx])=$(round(fv[idx]; digits=2)) (z=$(round(z_scores[idx]; digits=1)))" for idx in perm[1:min(4, NUM_FEATURES)] if z_scores[idx] > 0.5]
+
+        return Dict{String,Any}(
+            "engine_mode" => String(mode),
+            "nat_guard_dampened" => nat_dampened,
+            "flash_crowd" => flash_crowd,
+            "would_action" => is_ban ? "ban" : "allow",
+            "winning_member" => String(member),
+            "scores" => Dict{String,Any}(
+                "if" => round(Float64(s_if); digits=4),
+                "if_raw" => round(Float64(s_if_raw); digits=4),
+                "supervised" => isnan(s_sup) ? nothing : round(Float64(s_sup); digits=4),
+                "hybrid" => round(Float64(s_hybrid); digits=4),
+                "robust" => round(Float64(s_robust); digits=4),
+                "subnet" => round(Float64(s_subnet); digits=4),
+                "intel_boost" => round(Float64(intel.score_boost); digits=4),
+                "final" => round(Float64(s_final); digits=4),
+                "threshold" => round(Float64(threshold); digits=4),
+                "robust_threshold" => round(Float64(ens.robust_threshold); digits=4),
+                "subnet_threshold" => round(Float64(ens.subnet_threshold); digits=4),
+                "votes" => votes,
+                "vote_k" => ens.vote_k,
+                "alpha" => round(Float64(det.alpha); digits=3),
+            ),
+            "top_features" => top_feats,
+            "features" => feats_list,
+        )
     end
 end
 

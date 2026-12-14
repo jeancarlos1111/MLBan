@@ -3,6 +3,9 @@ module MLBan
 using PrecompileTools
 
 include("Types.jl")
+include("GeoIP.jl")
+include("ThreatIntel.jl")
+include("Alerts.jl")
 include("Config.jl")
 include("Tailer.jl")
 include("Parser.jl")
@@ -22,6 +25,9 @@ include("Daemon.jl")
 include("CLI.jl")
 
 using .Types
+using .GeoIP
+using .ThreatIntel
+using .Alerts
 using .Config
 using .Tailer
 using .Parser
@@ -40,7 +46,7 @@ using .Metrics
 using .Daemon
 using .CLI
 
-export Types, Config, Tailer, Parser, Features, SubnetAggregator, TrainingBuffer,
+export Types, GeoIP, ThreatIntel, Alerts, Config, Tailer, Parser, Features, SubnetAggregator, TrainingBuffer,
        IsolationForest, SupervisedModel, RobustDetector, SubnetDetector, HybridEngine, Storage, Actuator, ControlSocket, Metrics, Daemon, CLI,
        MLBanConfig, ServiceConfig, load_config, default_config, default_service_config, enabled_services,
        ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_line!,
@@ -117,11 +123,13 @@ end
     http_line = """203.0.113.10 - - [12/Dec/2026:21:45:59 +0000] "GET /index.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0" 0.012"""
     ssh_line  = """2026-12-13T09:15:46Z host sshd[100]: Failed password for invalid user admin from 203.0.113.20 port 44122 ssh2"""
     smtp_line = """2026-12-13T09:15:46Z host postfix/smtpd[200]: warning: unknown[203.0.113.30]: SASL LOGIN authentication failed: UGFzc3dvcmQ6"""
+    ftp_line  = """Sun Dec 13 09:15:46 2026 [pid 300] [admin] FAIL LOGIN: Client "::ffff:203.0.113.40\""""
     def = default_config()
     @compile_workload begin
         e_http, _ = parse_service_line(http_line; format=:combined)
         e_ssh, _  = parse_service_line(ssh_line; format=:syslog_ssh)
         e_smtp, _ = parse_service_line(smtp_line; format=:syslog_smtp)
+        e_ftp, _  = parse_service_line(ftp_line; format=:syslog_ftp)
 
         if e_http !== nothing
             st_h = SlidingWindowStore(def.services[:http].windows; service=:http)
@@ -154,16 +162,28 @@ end
             extract_features(st_m, e_smtp.ip, e_smtp.timestamp + 35.0)
         end
 
+        if e_ftp !== nothing
+            st_f = SlidingWindowStore(def.services[:ftp].windows; service=:ftp)
+            for i in 1:6
+                ef = FTPEvent(e_ftp.ip, e_ftp.timestamp + i * 5.0, e_ftp.daemon, e_ftp.kind, e_ftp.user_hash, e_ftp.has_user, e_ftp.is_priv_or_anon, e_ftp.src_port)
+                ingest!(st_f, ef, 5)
+            end
+            extract_features(st_f, e_ftp.ip, e_ftp.timestamp + 35.0)
+        end
+
         # Precompile ControlSocket JSON + CLI arg parsing + multi-service command dispatch
         req = JSON3.read("""{"cmd":"ping"}""", Dict{String,Any})
         JSON3.write(Dict{String,Any}("ok" => true, "pong" => true, "req" => req))
         JSON3.pretty(devnull, Dict{String,Any}("ok" => true, "pong" => true))
         CLI.parse_cli_args(["status", "--service", "ssh"])
+        CLI.parse_cli_args(["explain", "203.0.113.1", "--service", "ftp"])
         CLI.parse_cli_args(["unban", "203.0.113.1", "--service", "ssh"])
         CLI.parse_cli_args(["notify-unban", "203.0.113.1", "--service", "smtp"])
+        CLI.parse_cli_args(["intel-reload"])
+        CLI.parse_cli_args(["alert-test"])
 
         pc_svcs = Dict{Symbol,ServiceConfig}()
-        for s in (:http, :ssh, :smtp)
+        for s in (:http, :ssh, :smtp, :ftp)
             sc = def.services[s]
             pc_svcs[s] = ServiceConfig(s, true, String[], String[], String[], sc.format, 100, true, sc.windows, sc.ml, sc.actuator)
         end
@@ -172,6 +192,7 @@ end
         handle_control_command!(d, Dict{String,Any}("cmd" => "ping"))
         handle_control_command!(d, Dict{String,Any}("cmd" => "status"))
         handle_control_command!(d, Dict{String,Any}("cmd" => "recent", "limit" => 5))
+        handle_control_command!(d, Dict{String,Any}("cmd" => "explain", "ip" => "203.0.113.1"))
         handle_control_command!(d, Dict{String,Any}("cmd" => "ban", "service" => "ssh", "ip" => "203.0.113.1"))
         handle_control_command!(d, Dict{String,Any}("cmd" => "unban", "service" => "ssh", "ip" => "203.0.113.1"))
         handle_control_command!(d, Dict{String,Any}("cmd" => "notify-unban", "service" => "ssh", "ip" => "203.0.113.1"))

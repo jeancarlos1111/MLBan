@@ -16,13 +16,15 @@ try
     log_http = joinpath(tmpdir, "access.log")
     log_ssh  = joinpath(tmpdir, "auth.log")
     log_smtp = joinpath(tmpdir, "mail.log")
-    touch(log_http); touch(log_ssh); touch(log_smtp)
+    log_ftp  = joinpath(tmpdir, "vsftpd.log")
+    touch(log_http); touch(log_ssh); touch(log_smtp); touch(log_ftp)
 
     def = MLBan.default_config()
     svcs = Dict{Symbol,MLBan.ServiceConfig}(
         :http => MLBan.ServiceConfig(:http, true, [log_http], String[], String[], :auto, 50, false, def.services[:http].windows, def.services[:http].ml, def.services[:http].actuator),
         :ssh  => MLBan.ServiceConfig(:ssh,  true, [log_ssh],  String[], String[], :syslog_ssh, 50, false, def.services[:ssh].windows, def.services[:ssh].ml, def.services[:ssh].actuator),
         :smtp => MLBan.ServiceConfig(:smtp, true, [log_smtp], String[], String[], :syslog_smtp, 50, false, def.services[:smtp].windows, def.services[:smtp].ml, def.services[:smtp].actuator),
+        :ftp  => MLBan.ServiceConfig(:ftp,  true, [log_ftp],  String[], String[], :syslog_ftp, 50, false, def.services[:ftp].windows, def.services[:ftp].ml, def.services[:ftp].actuator),
     )
     mcfg = MLBan.Config.MetricsConfig(true, "127.0.0.1", 19108, prom_path, true, true)
     cfg = MLBan.MLBanConfig(svcs, MLBan.Config.DaemonConfig(sock_path, db_path, model_dir, 30.0), mcfg)
@@ -39,10 +41,14 @@ try
             ["--socket", sock_path, "status"],
             ["--socket", sock_path, "status", "--service", "ssh"],
             ["--socket", sock_path, "recent", "5"],
+            ["--socket", sock_path, "explain", "203.0.113.10"],
+            ["--socket", sock_path, "explain", "203.0.113.10", "--json"],
             ["--socket", sock_path, "ban", "203.0.113.10", "--service", "http"],
             ["--socket", sock_path, "unban", "203.0.113.10", "--service", "http"],
             ["--socket", sock_path, "notify-unban", "203.0.113.10", "--service", "http"],
             ["--socket", sock_path, "retrain", "--service", "http"],
+            ["--socket", sock_path, "intel-reload"],
+            ["--socket", sock_path, "alert-test"],
             ["--socket", sock_path, "metrics"],
             ["--socket", sock_path, "metrics", "--raw"],
         )
@@ -67,6 +73,7 @@ try
             MLBan.process_log_line!(d, :http, """198.51.100.1 - - [$ts_clf] "GET /page/$i HTTP/1.1" 200 2048 "-" "Mozilla/5.0" 0.015""")
             MLBan.process_log_line!(d, :ssh,  """$ts_iso srv sshd[10]: Accepted publickey for dev from 198.51.100.2 port $(50000+i) ssh2""")
             MLBan.process_log_line!(d, :smtp, """$ts_iso mx dovecot[20]: imap-login: Login: user=<u@example.com>, method=PLAIN, rip=198.51.100.3, lip=10.0.0.1""")
+            MLBan.process_log_line!(d, :ftp,  """$ts_iso ftp vsftpd[30]: [alice] OK LOGIN: Client "::ffff:198.51.100.4\"""" )
         end
 
         rng = MersenneTwister(1)

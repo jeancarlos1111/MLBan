@@ -1,7 +1,11 @@
 module Daemon
 
 using Logging
-using ..Types: LogEntry, SSHEvent, SMTPEvent, ServiceEvent, FeatureVector, Decision, NUM_FEATURES
+using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent, FeatureVector, Decision,
+               NUM_FEATURES, ZERO_ROBUST, ZERO_SUBNET, IPIntelContext, EMPTY_INTEL
+using ..GeoIP: GeoIPResolver, lookup_geoip, reload_geoip!
+using ..ThreatIntel: ThreatIntelStore, load_intel_feeds!, evaluate_intel, feed_entry_counts
+using ..Alerts: AlertManager, AlertEvent, start_alerts!, stop_alerts!, enqueue_alert!, send_test_alert!
 using ..Config: MLBanConfig, ServiceConfig, enabled_services
 using ..Tailer: LogTailer, tail_loop!, JournalTailer, journal_loop!, stop_journal_tailer!
 using ..Parser: parse_service_line
@@ -10,16 +14,18 @@ using ..Features: SlidingWindowStore, ingest!, extract_features, extract_all, ev
 using ..SubnetAggregator: SubnetTracker, observe_subnet!, subnet_signals, evict_subnets!,
                           tracked_subnet_count, subnet_cidr_for
 using ..SubnetDetector: should_ban_subnet_cidr
-using ..HybridEngine: HybridDetector, evaluate_ip!, retrain_hybrid!, save_engine, load_engine!,
+using ..HybridEngine: HybridDetector, evaluate_ip!, inspect_ip, retrain_hybrid!, save_engine, load_engine!,
                       engine_mode, purge_ip!, normal_buffer_stats
 using ..Storage: SQLiteStore, open_store, close_store!, record_decision!, record_feedback_for_ip!,
-                 fetch_feedback_rows, fetch_attack_canary, fetch_recent_decisions, record_model_run!,
-                 feedback_counts, last_ban_timestamp, services_with_decisions
+                 fetch_feedback_rows, fetch_attack_canary, fetch_recent_decisions, fetch_ip_history,
+                 record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions
 using ..Actuator: BanActuator, execute_ban!, execute_unban!, active_ban_count, is_currently_banned,
-                  consume_pending_unban!, clear_active_ban!, is_ban_expired, canonicalize_ip
+                  consume_pending_unban!, clear_active_ban!, is_ban_expired, canonicalize_ip,
+                  ip_actuator_state
 using ..ControlSocket: ControlServer, start_control_server!, stop_control_server!
 using ..Metrics: MetricsCollector, ServiceMetricsHandles, register_service_metrics!, inc_metric!,
                  record_eval_metric!, record_member_ban!, record_retrain_metric!, record_unban_metric!,
+                 record_intel_hit!, record_alert_metric!, update_intel_entries!,
                  update_system_gauges!, update_service_gauges!, render_metrics, write_textfile_atomic,
                  start_metrics_server!, stop_metrics_server!
 
@@ -72,12 +78,20 @@ mutable struct MLBanDaemon
     storage::SQLiteStore
     control::ControlServer
     metrics::MetricsCollector
+    geoip::GeoIPResolver
+    intel::ThreatIntelStore
+    alerts::AlertManager
     running::Ref{Bool}
     tasks::Vector{Task}
     started_at::Float64
 end
 
-function MLBanDaemon(cfg::MLBanConfig; cmd_runner::Union{Function,Nothing}=nothing)
+function MLBanDaemon(
+    cfg::MLBanConfig;
+    cmd_runner::Union{Function,Nothing}=nothing,
+    alert_http_post::Union{Function,Nothing}=nothing,
+    intel_downloader::Union{Function,Nothing}=nothing,
+)
     svcs = enabled_services(cfg)
     metrics = MetricsCollector(cfg.metrics)
     pipelines = Dict{Symbol,ServicePipeline}()
@@ -87,7 +101,12 @@ function MLBanDaemon(cfg::MLBanConfig; cmd_runner::Union{Function,Nothing}=nothi
     end
     storage = open_store(cfg.daemon.db_path)
     control = ControlServer(cfg.daemon.socket_path)
-    return MLBanDaemon(cfg, svcs, pipelines, storage, control, metrics, Ref(false), Task[], 0.0)
+    geoip = GeoIPResolver(; enabled=cfg.geoip.enabled, country_db_path=cfg.geoip.country_db_path, asn_db_path=cfg.geoip.asn_db_path)
+    intel = intel_downloader === nothing ? ThreatIntelStore(cfg.intel) : ThreatIntelStore(cfg.intel; downloader=intel_downloader)
+    update_intel_entries!(metrics, feed_entry_counts(intel))
+    on_alert_metric = (ch, st) -> record_alert_metric!(metrics, ch, st)
+    alerts = alert_http_post === nothing ? AlertManager(cfg.alerts; on_metric=on_alert_metric) : AlertManager(cfg.alerts; http_post=alert_http_post, on_metric=on_alert_metric)
+    return MLBanDaemon(cfg, svcs, pipelines, storage, control, metrics, geoip, intel, alerts, Ref(false), Task[], 0.0)
 end
 
 function _model_snapshot_path(d::MLBanDaemon, svc::Symbol)::String
@@ -120,13 +139,21 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
     pipe.lines_processed += 1
     inc_metric!(pipe.metrics.lines_processed)
     ip, ts = _event_ip_ts(ev)
+    is_bad = event_is_bad(ev)
+
+    intel_ctx = evaluate_intel(d.geoip, d.intel, ip; is_bad_event=is_bad)
+    if intel_ctx.policy_member !== :none
+        record_intel_hit!(d.metrics, pipe.name, intel_ctx.policy_member)
+    end
 
     early_bad = pipe.cfg.ensemble.enabled ? pipe.cfg.ensemble.early_eval_bad_events : 0
     should_eval = lock(pipe.lock) do
-        observe_subnet!(pipe.subnets, ip, ts, event_is_bad(ev), event_target_hash(ev))
+        observe_subnet!(pipe.subnets, ip, ts, is_bad, event_target_hash(ev))
         ingest!(pipe.windows, ev, pipe.cfg.ml.min_requests_to_score; early_eval_bad_events=early_bad)
     end
-    should_eval || return nothing
+    if !should_eval && !intel_ctx.force_ban
+        return nothing
+    end
 
     t0_ns = time_ns()
     fv, rs, ss, flash = lock(pipe.lock) do
@@ -139,9 +166,13 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
         )
         (f, r, s, fc)
     end
-    fv === nothing && return nothing
+    if fv === nothing
+        intel_ctx.force_ban || return nothing
+        fv = ntuple(_ -> 0.0f0, NUM_FEATURES)
+        rs = ZERO_ROBUST
+    end
 
-    dec = evaluate_ip!(pipe.engine, ip, fv, ts; flash_crowd=flash, robust=rs, subnet=ss)
+    dec = evaluate_ip!(pipe.engine, ip, fv, ts; flash_crowd=flash, robust=rs, subnet=ss, intel=intel_ctx)
     eval_dur = (time_ns() - t0_ns) * 1e-9
     if dec.reason == "warming_up_outlier_skipped"
         inc_metric!(pipe.metrics.warmup_outliers_rejected)
@@ -150,7 +181,7 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
     if dec.action === :ban
         record_member_ban!(pipe.metrics, dec.member)
         cidr = (dec.member === :subnet && should_ban_subnet_cidr(ss, pipe.cfg.ensemble)) ? subnet_cidr_for(ip) : nothing
-        jitter = (d.running[] && pipe.cfg.ensemble.enabled) ? Float64(pipe.cfg.ensemble.ban_jitter_sec) : 0.0
+        jitter = (d.running[] && pipe.cfg.ensemble.enabled && !intel_ctx.force_ban) ? Float64(pipe.cfg.ensemble.ban_jitter_sec) : 0.0
         if jitter > 0.0
             delay = rand() * jitter
             @async begin
@@ -160,6 +191,7 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
                 startswith(final_dec.reason, "fail2ban_error:") && inc_metric!(pipe.metrics.f2b_errors)
                 if final_dec.action in (:ban, :dry_ban, :circuit_break)
                     record_decision!(d.storage, final_dec)
+                    enqueue_alert!(d.alerts, AlertEvent(final_dec, pipe.cfg.actuator.jail_name))
                 end
             end
             return dec
@@ -169,6 +201,7 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
             startswith(final_dec.reason, "fail2ban_error:") && inc_metric!(pipe.metrics.f2b_errors)
             if final_dec.action in (:ban, :dry_ban, :circuit_break)
                 record_decision!(d.storage, final_dec)
+                enqueue_alert!(d.alerts, AlertEvent(final_dec, pipe.cfg.actuator.jail_name))
             end
             return final_dec
         end
@@ -212,6 +245,11 @@ function _retrain_service!(d::MLBanDaemon, pipe::ServicePipeline; force::Bool=fa
     mpath = _model_snapshot_path(d, pipe.name)
     if metrics.mode !== :rejected_poison_guard
         save_engine(pipe.engine, mpath)
+    else
+        enqueue_alert!(
+            d.alerts,
+            AlertEvent(:poison_guard, pipe.name, "", time(), 0.0f0, :allow, pipe.engine.last_guard_reason, pipe.cfg.actuator.jail_name, "", UInt32(0), "", gethostname()),
+        )
     end
     record_model_run!(d.storage, metrics, mpath)
     dt = (time_ns() - t0_ns) * 1e-9
@@ -277,6 +315,66 @@ end
 """
 Handle JSON control commands over the Unix Domain Socket.
 """
+function _explain_service_ip(d::MLBanDaemon, pipe::ServicePipeline, canon_ip::AbstractString, intel::IPIntelContext, now_ts::Float64)::Dict{String,Any}
+    act_state = ip_actuator_state(pipe.actuator, canon_ip, now_ts)
+    w_count, last_seen, fv, rs, ss, flash = lock(pipe.lock) do
+        w = get(pipe.windows.windows, canon_ip, nothing)
+        wc = w === nothing ? 0 : w.count
+        ls = w === nothing ? 0.0 : w.last_seen
+        ref_ts = ls > 0.0 ? ls : now_ts
+        f, r = extract_all(pipe.windows, canon_ip, ref_ts)
+        s = subnet_signals(pipe.subnets, canon_ip, ref_ts)
+        fc = is_flash_crowd(
+            pipe.windows.global_baseline,
+            active_ip_count(pipe.windows);
+            rate_multiplier=pipe.cfg.ml.flash_crowd_rate_multiplier,
+        )
+        (wc, ls, f, r, s, fc)
+    end
+
+    live_eval = fv === nothing ? nothing : inspect_ip(pipe.engine, canon_ip, fv; flash_crowd=flash, robust=rs, subnet=ss, intel=intel)
+    rtau = pipe.cfg.ensemble.robust_tau
+    rnames = if pipe.name === :ssh
+        ("fails_long", "distinct_failed_users_long", "invalid_users_long", "fails_per_min_long")
+    elseif pipe.name === :smtp
+        ("sasl_fails_long", "distinct_failed_accts_long", "rcpt_5xx_long", "fails_per_min_long")
+    elseif pipe.name === :ftp
+        ("ftp_fails_long", "distinct_failed_users_long", "invalid_or_abuse_long", "fails_per_min_long")
+    else
+        ("err_4xx_long", "distinct_404_long", "err_5xx_slow_long", "bad_per_min_long")
+    end
+
+    hist = fetch_ip_history(d.storage, canon_ip; service=pipe.name, limit=10)
+    return Dict{String,Any}(
+        "service" => String(pipe.name),
+        "engine_mode" => String(engine_mode(pipe.engine)),
+        "actuator" => act_state,
+        "window" => Dict{String,Any}(
+            "events_in_window" => w_count,
+            "min_requests_to_score" => pipe.cfg.ml.min_requests_to_score,
+            "last_seen_ago_sec" => last_seen > 0.0 ? round(max(0.0, now_ts - last_seen); digits=1) : nothing,
+        ),
+        "live_evaluation" => live_eval,
+        "robust_signals" => Dict{String,Any}(
+            rnames[1] => Dict("value" => round(Float64(rs[1]); digits=2), "tau" => Float64(rtau[1])),
+            rnames[2] => Dict("value" => round(Float64(rs[2]); digits=2), "tau" => Float64(rtau[2])),
+            rnames[3] => Dict("value" => round(Float64(rs[3]); digits=2), "tau" => Float64(rtau[3])),
+            rnames[4] => Dict("value" => round(Float64(rs[5]); digits=2), "tau" => Float64(rtau[4])),
+            "worst_subbucket_bad_ratio" => round(Float64(rs[4]); digits=3),
+        ),
+        "subnet_signals" => Dict{String,Any}(
+            "subnet" => something(subnet_cidr_for(canon_ip), ""),
+            "distinct_ips" => Int(round(ss.distinct_ips)),
+            "bad_ips" => Int(round(ss.bad_ips)),
+            "bad_events" => Int(round(ss.bad_events)),
+            "distinct_targets" => Int(round(ss.distinct_targets)),
+            "tau_ips" => Float64(pipe.cfg.ensemble.subnet_tau_ips),
+            "tau_events" => Float64(pipe.cfg.ensemble.subnet_tau_events),
+        ),
+        "history" => hist,
+    )
+end
+
 function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{String,Any}
     cmd = lowercase(string(get(req, "cmd", "")))
 
@@ -485,6 +583,50 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
     elseif cmd == "metrics"
         body = render_metrics(d.metrics, () -> _sync_metrics!(d))
         return Dict{String,Any}("ok" => true, "format" => "prometheus", "body" => body)
+    elseif cmd == "explain"
+        ip = strip(string(get(req, "ip", "")))
+        isempty(ip) && return Dict{String,Any}("ok" => false, "error" => "missing 'ip'")
+        canon_ip = canonicalize_ip(ip)
+        canon_ip === nothing && return Dict{String,Any}("ok" => false, "error" => "invalid IP address: $ip")
+
+        ok_s, svc_filter, err_s = _resolve_service_arg(d, get(req, "service", nothing); allow_all=true)
+        !ok_s && return Dict{String,Any}("ok" => false, "error" => err_s)
+        now_ts = Float64(get(req, "now_ts", time()))
+
+        intel_ctx = evaluate_intel(d.geoip, d.intel, canon_ip; is_bad_event=false)
+        target_svcs = svc_filter === nothing ? d.service_order : [svc_filter]
+        svc_reports = Dict{String,Any}()
+        for s in target_svcs
+            svc_reports[String(s)] = _explain_service_ip(d, d.pipelines[s], canon_ip, intel_ctx, now_ts)
+        end
+
+        return Dict{String,Any}(
+            "ok" => true,
+            "ip" => canon_ip,
+            "subnet" => something(subnet_cidr_for(canon_ip), ""),
+            "intel" => Dict{String,Any}(
+                "country" => intel_ctx.country,
+                "asn" => Int(intel_ctx.asn),
+                "as_org" => intel_ctx.as_org,
+                "feeds" => intel_ctx.feeds,
+                "policy_mode" => String(d.cfg.intel.enabled ? d.cfg.intel.mode : :disabled),
+                "score_boost" => round(Float64(intel_ctx.score_boost); digits=3),
+                "force_ban" => intel_ctx.force_ban,
+                "policy_reason" => intel_ctx.policy_reason,
+            ),
+            "services" => svc_reports,
+        )
+    elseif cmd == "intel-reload"
+        geo_reloaded = reload_geoip!(d.geoip; force=true)
+        counts = d.cfg.intel.enabled ? load_intel_feeds!(d.intel; allow_network=true) : Dict{String,Int}()
+        update_intel_entries!(d.metrics, counts)
+        return Dict{String,Any}(
+            "ok" => true,
+            "geoip_reloaded" => geo_reloaded,
+            "feeds" => counts,
+        )
+    elseif cmd == "alert-test"
+        return send_test_alert!(d.alerts)
     else
         return Dict{String,Any}("ok" => false, "error" => "unknown command: $cmd")
     end
@@ -496,6 +638,15 @@ function start_daemon!(d::MLBanDaemon)
 
     start_control_server!(d.control, req -> handle_control_command!(d, req))
     start_metrics_server!(d.metrics, () -> _sync_metrics!(d))
+    start_alerts!(d.alerts)
+
+    if d.cfg.intel.enabled && !isempty(d.cfg.intel.feeds)
+        intel_init = @async begin
+            counts = load_intel_feeds!(d.intel; allow_network=true)
+            update_intel_entries!(d.metrics, counts)
+        end
+        push!(d.tasks, intel_init)
+    end
 
     for svc in d.service_order
         pipe = d.pipelines[svc]
@@ -512,8 +663,10 @@ function start_daemon!(d::MLBanDaemon)
 
     min_retrain_min = minimum(d.pipelines[s].cfg.ml.retrain_interval_minutes for s in d.service_order)
     retrain_sec = max(60.0, min_retrain_min * 60.0)
+    intel_refresh_sec = max(60.0, d.cfg.intel.refresh_interval_minutes * 60.0)
     gc_task = @async begin
         last_retrain = time()
+        last_intel_refresh = time()
         while d.running[]
             sleep(min(d.cfg.daemon.gc_interval_sec, 2.0))
             d.running[] || break
@@ -523,6 +676,18 @@ function start_daemon!(d::MLBanDaemon)
                 lock(pipe.lock) do
                     evict_stale!(pipe.windows, now_ts)
                     evict_subnets!(pipe.subnets, now_ts)
+                end
+            end
+            if d.cfg.geoip.enabled
+                reload_geoip!(d.geoip; force=false)
+            end
+            if d.cfg.intel.enabled && !isempty(d.cfg.intel.feeds) && (now_ts - last_intel_refresh) >= intel_refresh_sec
+                last_intel_refresh = now_ts
+                try
+                    counts = load_intel_feeds!(d.intel; allow_network=true)
+                    update_intel_entries!(d.metrics, counts)
+                catch e
+                    @warn "Periodic Threat Intel refresh failed" exception=e
                 end
             end
             if !isempty(d.cfg.metrics.textfile_path)
@@ -554,6 +719,7 @@ function stop_daemon!(d::MLBanDaemon)
     d.running[] = false
     stop_control_server!(d.control)
     stop_metrics_server!(d.metrics)
+    stop_alerts!(d.alerts)
     for svc in d.service_order
         jt = d.pipelines[svc].journal_tailer
         jt !== nothing && stop_journal_tailer!(jt)
