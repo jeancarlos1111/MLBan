@@ -3,11 +3,11 @@ module Storage
 using SQLite
 using DBInterface
 using JSON3
-using ..Types: FeatureVector, Decision, ModelMetrics, NUM_FEATURES
+using ..Types: FeatureVector, Decision, ModelMetrics, NUM_FEATURES, feature_names_for
 
 export SQLiteStore, open_store, close_store!, record_decision!, record_feedback!,
        record_feedback_for_ip!, fetch_feedback_rows, fetch_attack_canary, fetch_recent_decisions,
-       record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions
+       fetch_ip_history, record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions
 
 mutable struct SQLiteStore
     db::SQLite.DB
@@ -38,12 +38,22 @@ function open_store(path::AbstractString)::SQLiteStore
             action TEXT NOT NULL,
             reason TEXT NOT NULL,
             features_json TEXT NOT NULL,
-            member TEXT NOT NULL DEFAULT 'hybrid'
+            member TEXT NOT NULL DEFAULT 'hybrid',
+            country TEXT NOT NULL DEFAULT '',
+            asn INTEGER NOT NULL DEFAULT 0,
+            intel_feeds TEXT NOT NULL DEFAULT ''
         );
     """)
-    try
-        DBInterface.execute(db, "ALTER TABLE decisions ADD COLUMN member TEXT NOT NULL DEFAULT 'hybrid';")
-    catch
+    for alter_sql in (
+        "ALTER TABLE decisions ADD COLUMN member TEXT NOT NULL DEFAULT 'hybrid';",
+        "ALTER TABLE decisions ADD COLUMN country TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE decisions ADD COLUMN asn INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE decisions ADD COLUMN intel_feeds TEXT NOT NULL DEFAULT '';",
+    )
+        try
+            DBInterface.execute(db, alter_sql)
+        catch
+        end
     end
     DBInterface.execute(db, "CREATE INDEX IF NOT EXISTS idx_decisions_svc_ip_ts ON decisions(service, ip, timestamp DESC);")
 
@@ -109,8 +119,8 @@ function record_decision!(store::SQLiteStore, dec::Decision)::Int64
         DBInterface.execute(
             store.db,
             """
-            INSERT INTO decisions (service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features_json, member)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO decisions (service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features_json, member, country, asn, intel_feeds)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 String(dec.service),
@@ -124,6 +134,9 @@ function record_decision!(store::SQLiteStore, dec::Decision)::Int64
                 dec.reason,
                 fjson,
                 String(dec.member),
+                dec.country,
+                Int(dec.asn),
+                dec.intel_feeds,
             ),
         )
         res = DBInterface.execute(store.db, "SELECT last_insert_rowid() AS id")
@@ -334,7 +347,7 @@ function fetch_recent_decisions(
             DBInterface.execute(
                 store.db,
                 """
-                SELECT id, service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, member
+                SELECT id, service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, member, country, asn, intel_feeds
                 FROM decisions
                 ORDER BY timestamp DESC
                 LIMIT ?
@@ -345,7 +358,7 @@ function fetch_recent_decisions(
             DBInterface.execute(
                 store.db,
                 """
-                SELECT id, service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, member
+                SELECT id, service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, member, country, asn, intel_feeds
                 FROM decisions
                 WHERE service = ?
                 ORDER BY timestamp DESC
@@ -355,6 +368,7 @@ function fetch_recent_decisions(
             )
         end
         for row in res
+            feeds_s = ismissing(row[:intel_feeds]) ? "" : String(row[:intel_feeds])
             push!(out, Dict{String,Any}(
                 "id" => Int64(row[:id]),
                 "service" => String(row[:service]),
@@ -367,10 +381,128 @@ function fetch_recent_decisions(
                 "action" => String(row[:action]),
                 "reason" => String(row[:reason]),
                 "member" => ismissing(row[:member]) ? "hybrid" : String(row[:member]),
+                "country" => ismissing(row[:country]) ? "" : String(row[:country]),
+                "asn" => ismissing(row[:asn]) ? 0 : Int(row[:asn]),
+                "intel_feeds" => isempty(feeds_s) ? String[] : String.(split(feeds_s, ",")),
             ))
         end
     end
     return out
+end
+
+"""
+Fetch historical decisions and feedback entries for a specific `ip` (optionally scoped to `service`)
+for `mlban explain <IP>`.
+"""
+function fetch_ip_history(
+    store::SQLiteStore,
+    ip::AbstractString;
+    service::Union{Symbol,Nothing}=nothing,
+    limit::Int=10,
+)::Dict{String,Any}
+    decisions = Dict{String,Any}[]
+    fb_entries = Dict{String,Any}[]
+    tp_cnt = 0
+    fp_cnt = 0
+    ip_s = String(ip)
+    lock(store.lock) do
+        res_d = if service === nothing
+            DBInterface.execute(
+                store.db,
+                """
+                SELECT id, service, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features_json, member, country, asn, intel_feeds
+                FROM decisions
+                WHERE ip = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (ip_s, limit),
+            )
+        else
+            DBInterface.execute(
+                store.db,
+                """
+                SELECT id, service, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features_json, member, country, asn, intel_feeds
+                FROM decisions
+                WHERE service = ? AND ip = ?
+                ORDER BY timestamp DESC
+                LIMIT ?
+                """,
+                (String(service), ip_s, limit),
+            )
+        end
+        for row in res_d
+            svc_sym = Symbol(String(row[:service]))
+            fv = _json_to_fv(String(row[:features_json]))
+            named_feats = Dict{String,Float64}()
+            if fv !== nothing
+                fnames = feature_names_for(svc_sym)
+                for j in 1:NUM_FEATURES
+                    named_feats[String(fnames[j])] = round(Float64(fv[j]); digits=4)
+                end
+            end
+            feeds_s = ismissing(row[:intel_feeds]) ? "" : String(row[:intel_feeds])
+            push!(decisions, Dict{String,Any}(
+                "id" => Int64(row[:id]),
+                "service" => String(row[:service]),
+                "timestamp" => Float64(row[:timestamp]),
+                "score_if" => round(Float64(row[:score_if]); digits=4),
+                "score_sup" => ismissing(row[:score_sup]) ? nothing : round(Float64(row[:score_sup]); digits=4),
+                "score_final" => round(Float64(row[:score_final]); digits=4),
+                "threshold_used" => round(Float64(row[:threshold_used]); digits=4),
+                "action" => String(row[:action]),
+                "reason" => String(row[:reason]),
+                "member" => ismissing(row[:member]) ? "hybrid" : String(row[:member]),
+                "country" => ismissing(row[:country]) ? "" : String(row[:country]),
+                "asn" => ismissing(row[:asn]) ? 0 : Int(row[:asn]),
+                "intel_feeds" => isempty(feeds_s) ? String[] : String.(split(feeds_s, ",")),
+                "features" => named_feats,
+            ))
+        end
+
+        res_f = if service === nothing
+            DBInterface.execute(
+                store.db,
+                """
+                SELECT id, service, label, source, created_at
+                FROM feedback
+                WHERE ip = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (ip_s, limit),
+            )
+        else
+            DBInterface.execute(
+                store.db,
+                """
+                SELECT id, service, label, source, created_at
+                FROM feedback
+                WHERE service = ? AND ip = ?
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (String(service), ip_s, limit),
+            )
+        end
+        for row in res_f
+            lbl = Int(row[:label])
+            lbl == 1 ? (tp_cnt += 1) : (fp_cnt += 1)
+            push!(fb_entries, Dict{String,Any}(
+                "id" => Int64(row[:id]),
+                "service" => String(row[:service]),
+                "label" => lbl == 1 ? "tp" : "fp",
+                "source" => String(row[:source]),
+                "created_at" => Float64(row[:created_at]),
+            ))
+        end
+    end
+    return Dict{String,Any}(
+        "decisions" => decisions,
+        "feedback_tp" => tp_cnt,
+        "feedback_fp" => fp_cnt,
+        "feedback" => fb_entries,
+    )
 end
 
 function record_model_run!(store::SQLiteStore, m::ModelMetrics, model_path::AbstractString)
