@@ -1,4 +1,4 @@
-# MLBan Multi-Service Configuration (HTTP + SSH + SMTP)
+# MLBan Multi-Service Configuration (HTTP + SSH + SMTP + FTP)
 
 [daemon]
 socket_path = "/tmp/mlban.sock"
@@ -148,3 +148,86 @@ warmup_samples = 100
 [services.smtp.actuator]
 jail_name = "mlban-smtp"
 max_bans_per_minute = 20
+
+# ---------------------------------------------------------------------------
+# 4. FTP Service (vsftpd native/syslog, ProFTPD, Pure-FTPd)
+# ---------------------------------------------------------------------------
+[services.ftp]
+enabled = false
+paths = ["/var/log/vsftpd.log"]
+journal_units = []
+format = "syslog_ftp"             # Auto-detects native vsftpd.log + syslog vsftpd/proftpd/pure-ftpd
+poll_interval_ms = 100
+start_at_end = true
+
+[services.ftp.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 1.0
+max_events_per_ip = 256
+
+[services.ftp.ml]
+ban_threshold = 0.90
+min_requests_to_score = 5
+min_feedback_for_supervised = 40
+warmup_samples = 100
+
+[services.ftp.actuator]
+jail_name = "mlban-ftp"
+max_bans_per_minute = 20
+
+# ---------------------------------------------------------------------------
+# GeoIP (Pure-Julia .mmdb reader: MaxMind GeoLite2 / DB-IP Lite)
+# ---------------------------------------------------------------------------
+[geoip]
+enabled = false
+country_db_path = ""              # e.g. "/var/lib/mlban/GeoLite2-Country.mmdb"
+asn_db_path = ""                  # e.g. "/var/lib/mlban/GeoLite2-ASN.mmdb"
+
+# ---------------------------------------------------------------------------
+# Threat Intel Feeds & Geo Policy
+# ---------------------------------------------------------------------------
+[intel]
+enabled = false
+mode = "hybrid"                   # "enrich" | "hybrid" | "block"
+cache_dir = "data/intel_cache"
+refresh_interval_minutes = 360
+timeout_sec = 15.0
+feed_score_boost = 0.25
+ban_on_bad_event = true
+country_score_boost = 0.08
+high_risk_countries = []          # e.g. ["KP", "IR"]
+blocked_countries = []            # e.g. []
+paths = []                        # Local CIDR/IP blocklist files
+
+# Example remote Threat Intel feed:
+# [[intel.feeds]]
+# name = "spamhaus_drop"
+# url = "https://www.spamhaus.org/drop/drop.txt"
+
+# ---------------------------------------------------------------------------
+# Alerts (Async Telegram Bot API + Webhooks JSON / Slack / Discord)
+# ---------------------------------------------------------------------------
+[alerts]
+enabled = false
+events = ["ban", "circuit_break", "poison_guard"]
+dedup_window_sec = 300.0
+max_alerts_per_minute = 20
+max_retries = 2
+
+[alerts.telegram]
+enabled = false
+bot_token = ""                    # Or set MLBAN_TELEGRAM_BOT_TOKEN env var
+chat_id = ""                      # Or set MLBAN_TELEGRAM_CHAT_ID env var
+thread_id = 0
+timeout_sec = 5.0
+
+# Example webhook target:
+# [[alerts.webhooks]]
+# name = "ops-webhook"
+# enabled = true
+# url = ""                        # Or set MLBAN_WEBHOOK_URL env var
+# format = "json"                 # "json" | "slack" | "discord"
+# timeout_sec = 5.0

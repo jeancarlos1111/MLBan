@@ -77,8 +77,46 @@ using MLBan.Storage
         @test_throws ArgumentError load_config(bad_no_svc)
 
         bad_unknown_svc = joinpath(tmpdir, "bad_unknown.toml")
-        write(bad_unknown_svc, "[services.ftp]\nenabled = true\npaths = [\"/tmp/ftp.log\"]\n")
+        write(bad_unknown_svc, "[services.rdp]\nenabled = true\npaths = [\"/tmp/rdp.log\"]\n")
         @test_throws ArgumentError load_config(bad_unknown_svc)
+
+        ftp_cfg_path = joinpath(tmpdir, "ftp_v02.toml")
+        write(ftp_cfg_path, """
+        [services.ftp]
+        enabled = true
+        paths = ["/tmp/vsftpd.log"]
+        format = "syslog_ftp"
+
+        [geoip]
+        enabled = true
+        country_db_path = "/tmp/country.mmdb"
+
+        [intel]
+        enabled = true
+        mode = "hybrid"
+        high_risk_countries = ["KP"]
+
+        [alerts]
+        enabled = true
+        events = ["ban", "poison_guard"]
+
+        [alerts.telegram]
+        enabled = true
+        bot_token = "tok"
+        chat_id = "123"
+
+        [[alerts.webhooks]]
+        name = "slack-ops"
+        url = "https://hooks.slack.test/abc"
+        format = "slack"
+        """)
+        c_v02 = load_config(ftp_cfg_path)
+        @test enabled_services(c_v02) == [:ftp]
+        @test c_v02.services[:ftp].actuator.jail_name == "mlban-ftp"
+        @test c_v02.geoip.enabled && c_v02.geoip.country_db_path == "/tmp/country.mmdb"
+        @test c_v02.intel.enabled && c_v02.intel.mode === :hybrid && ("KP" in c_v02.intel.high_risk_countries)
+        @test c_v02.alerts.enabled && c_v02.alerts.telegram.enabled && length(c_v02.alerts.webhooks) == 1
+        @test c_v02.alerts.webhooks[1].format === :slack
 
         bad_all_disabled = joinpath(tmpdir, "bad_disabled.toml")
         write(bad_all_disabled, "[services.http]\nenabled = false\npaths = [\"/tmp/a.log\"]\n")
