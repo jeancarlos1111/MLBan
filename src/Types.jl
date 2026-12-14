@@ -3,13 +3,14 @@ module Types
 using Sockets
 
 export SUPPORTED_SERVICES, NUM_FEATURES, NUM_ROBUST,
-       HTTP_FEATURE_NAMES, SSH_FEATURE_NAMES, SMTP_FEATURE_NAMES, FEATURE_NAMES, SERVICE_FEATURE_NAMES,
+       HTTP_FEATURE_NAMES, SSH_FEATURE_NAMES, SMTP_FEATURE_NAMES, FTP_FEATURE_NAMES, FEATURE_NAMES, SERVICE_FEATURE_NAMES,
        feature_names_for,
-       LogEntry, SSHEvent, SMTPEvent, ServiceEvent,
+       LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent,
        FeatureVector, RobustSignals, SubnetSignals, ZERO_ROBUST, ZERO_SUBNET,
+       IPIntelContext, EMPTY_INTEL,
        Decision, ModelMetrics, CIDRRange, ip_in_cidr, cidr_overlaps
 
-const SUPPORTED_SERVICES = (:http, :ssh, :smtp)
+const SUPPORTED_SERVICES = (:http, :ssh, :smtp, :ftp)
 const NUM_FEATURES = 16
 const NUM_ROBUST = 8
 
@@ -70,17 +71,38 @@ const SMTP_FEATURE_NAMES = (
     :multi_proto_flag,
 )
 
+const FTP_FEATURE_NAMES = (
+    :event_rate_short,
+    :event_rate_med,
+    :burst_ratio,
+    :ip_vs_global_rate_ratio,
+    :auth_fail_ratio,
+    :invalid_user_ratio,
+    :unique_user_ratio,
+    :user_entropy,
+    :priv_anon_target_ratio,
+    :preauth_disconnect_ratio,
+    :protocol_abuse_ratio,
+    :zero_success_flag,
+    :iat_mean_ms,
+    :iat_cv,
+    :timeout_ratio,
+    :port_churn_log,
+)
+
 const FEATURE_NAMES = HTTP_FEATURE_NAMES
 
 const SERVICE_FEATURE_NAMES = Dict{Symbol,NTuple{NUM_FEATURES,Symbol}}(
     :http => HTTP_FEATURE_NAMES,
     :ssh  => SSH_FEATURE_NAMES,
     :smtp => SMTP_FEATURE_NAMES,
+    :ftp  => FTP_FEATURE_NAMES,
 )
 
 @inline function feature_names_for(service::Symbol)::NTuple{NUM_FEATURES,Symbol}
     service === :ssh && return SSH_FEATURE_NAMES
     service === :smtp && return SMTP_FEATURE_NAMES
+    service === :ftp && return FTP_FEATURE_NAMES
     return HTTP_FEATURE_NAMES
 end
 
@@ -128,7 +150,23 @@ struct SMTPEvent
     has_account::Bool
 end
 
-const ServiceEvent = Union{LogEntry,SSHEvent,SMTPEvent}
+"""
+Parsed FTP security event (`vsftpd`, `ProFTPD`, `Pure-FTPd`) from native log, syslog, or journald.
+`daemon` ∈ (:vsftpd, :proftpd, :pureftpd)
+`kind` ∈ (:login_ok, :auth_fail, :invalid_user, :preauth_disconnect, :proto_abuse, :timeout)
+"""
+struct FTPEvent
+    ip::String
+    timestamp::Float64
+    daemon::Symbol
+    kind::Symbol
+    user_hash::UInt64
+    has_user::Bool
+    is_priv_or_anon::Bool
+    src_port::Int32
+end
+
+const ServiceEvent = Union{LogEntry,SSHEvent,SMTPEvent,FTPEvent}
 
 """
 Fixed-size 16-feature vector for ML inference across any service pipeline.
@@ -154,6 +192,21 @@ end
 const ZERO_SUBNET = SubnetSignals(0.0f0, 0.0f0, 0.0f0, 0.0f0)
 
 """
+GeoIP + Threat Intel enrichment and policy context for an IP address.
+"""
+struct IPIntelContext
+    country::String
+    asn::UInt32
+    as_org::String
+    feeds::Vector{String}
+    score_boost::Float32
+    force_ban::Bool
+    policy_member::Symbol    # :none, :intel, :geoip
+    policy_reason::String
+end
+const EMPTY_INTEL = IPIntelContext("", UInt32(0), "", String[], 0.0f0, false, :none, "")
+
+"""
 Evaluation result produced by HybridEngine / BanActuator for a specific service.
 """
 struct Decision
@@ -168,7 +221,27 @@ struct Decision
     reason::String
     features::FeatureVector
     robust::RobustSignals
-    member::Symbol           # :hybrid, :robust, :subnet, :vote, :warmup, :allow
+    member::Symbol           # :hybrid, :robust, :subnet, :vote, :intel, :geoip, :manual, :warmup, :allow
+    country::String
+    asn::UInt32
+    intel_feeds::String
+end
+
+function Decision(
+    service::Symbol,
+    ip::String,
+    timestamp::Float64,
+    score_if::Float32,
+    score_sup::Float32,
+    score_final::Float32,
+    threshold_used::Float32,
+    action::Symbol,
+    reason::String,
+    features::FeatureVector,
+    robust::RobustSignals,
+    member::Symbol,
+)
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, "", UInt32(0), "")
 end
 
 function Decision(
@@ -183,7 +256,7 @@ function Decision(
     reason::String,
     features::FeatureVector,
 )
-    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, ZERO_ROBUST, :hybrid)
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, ZERO_ROBUST, :hybrid, "", UInt32(0), "")
 end
 
 """

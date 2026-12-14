@@ -3,10 +3,11 @@ module Parser
 using Dates
 using JSON3
 using Sockets
-using ..Types: LogEntry, SSHEvent, SMTPEvent, ServiceEvent
+using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent
 
 export parse_log_line, parse_combined_line, parse_caddy_json_line,
-       parse_syslog_header, parse_ssh_line, parse_smtp_line, parse_service_line
+       parse_syslog_header, parse_ssh_line, parse_smtp_line, parse_ftp_line,
+       parse_ftp_result, parse_service_line
 
 const MONTH_MAP = Dict{String,Int}(
     "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
@@ -38,6 +39,10 @@ const MONTH_MAP = Dict{String,Int}(
         nothing
     end
     parsed === nothing && return nothing
+    # Normalize IPv4-mapped IPv6 addresses (e.g. `::ffff:203.0.113.5` from vsftpd) to canonical IPv4
+    if parsed isa IPv6 && (parsed.host >> 32) == UInt128(0x0000ffff)
+        return string(IPv4(UInt32(parsed.host & UInt128(0xffffffff))))
+    end
     return string(parsed)
 end
 
@@ -655,9 +660,230 @@ end
 
 parse_smtp_line(line::AbstractString; kwargs...) = first(parse_smtp_result(line; kwargs...))
 
+# ---------------------------------------------------------------------------
+# FTP (vsftpd native + syslog, ProFTPD, Pure-FTPd) Parser
+# ---------------------------------------------------------------------------
+
+@inline function _is_ftp_priv_or_anon(u::AbstractString)::Bool
+    low = lowercase(strip(u))
+    return low in ("root", "admin", "administrator", "ftp", "anonymous")
+end
+
+function _parse_vsftpd_native_header(line::AbstractString)
+    # Format: `Sun Dec 13 09:15:46 2026 [pid 1234] ...`
+    s = lstrip(line)
+    ncodeunits(s) < 28 && return nothing
+    # Skip 3-letter weekday + spaces
+    sp1 = findfirst(' ', s)
+    (sp1 === nothing || sp1 != 4) && return nothing
+    rest0 = lstrip(SubString(s, sp1 + 1))
+    ncodeunits(rest0) < 20 && return nothing
+
+    mon_str = String(SubString(rest0, 1, 3))
+    month = get(MONTH_MAP, mon_str, 0)
+    month == 0 && return nothing
+
+    rest1 = lstrip(SubString(rest0, 4))
+    sp_day = findfirst(' ', rest1)
+    sp_day === nothing && return nothing
+    day = tryparse(Int, SubString(rest1, 1, sp_day - 1))
+    day === nothing && return nothing
+
+    rest2 = lstrip(SubString(rest1, sp_day + 1))
+    ncodeunits(rest2) < 14 && return nothing
+    hr = tryparse(Int, SubString(rest2, 1, 2))
+    mi = tryparse(Int, SubString(rest2, 4, 5))
+    sc = tryparse(Int, SubString(rest2, 7, 8))
+    (hr === nothing || mi === nothing || sc === nothing) && return nothing
+
+    rest3 = lstrip(SubString(rest2, 9))
+    sp_yr = findfirst(' ', rest3)
+    sp_yr === nothing && return nothing
+    yr = tryparse(Int, SubString(rest3, 1, sp_yr - 1))
+    (yr === nothing || yr < 1970 || yr > 2100) && return nothing
+
+    ts = try
+        datetime2unix(DateTime(yr, month, day, hr, mi, sc))
+    catch
+        return nothing
+    end
+
+    body = lstrip(SubString(rest3, sp_yr + 1))
+    startswith(body, "[pid ") || return nothing
+    rb = findfirst(']', body)
+    rb === nothing && return nothing
+    msg = lstrip(SubString(body, nextind(body, rb)))
+    return (ts, msg)
+end
+
+function _extract_vsftpd_client_ip(msg::AbstractString)::Union{String,Nothing}
+    r = findfirst("Client \"", msg)
+    r === nothing && return nothing
+    tail = SubString(msg, last(r) + 1)
+    q = findfirst('"', tail)
+    q === nothing && return nothing
+    return _validate_ip(SubString(tail, 1, prevind(tail, q)))
+end
+
+function _parse_vsftpd_body(ts::Float64, msg::AbstractString)::Tuple{Union{FTPEvent,Nothing},Bool}
+    # Optional leading `[username]`
+    user = ""
+    rest = msg
+    if startswith(rest, '[')
+        rb = findfirst(']', rest)
+        if rb !== nothing
+            cand_u = strip(SubString(rest, 2, prevind(rest, rb)))
+            if !startswith(cand_u, "pid ")
+                user = String(cand_u)
+                rest = lstrip(SubString(rest, nextind(rest, rb)))
+            end
+        end
+    end
+
+    ip = _extract_vsftpd_client_ip(rest)
+    ip === nothing && return (nothing, true)
+
+    has_u = !isempty(user)
+    uh = has_u ? hash(lowercase(user)) : UInt64(0)
+    is_priv = has_u && _is_ftp_priv_or_anon(user)
+
+    if startswith(rest, "OK LOGIN:")
+        return (FTPEvent(ip, ts, :vsftpd, :login_ok, uh, has_u, is_priv, Int32(0)), false)
+    elseif startswith(rest, "FAIL LOGIN:")
+        kind = (lowercase(user) in ("anonymous", "ftp")) ? :invalid_user : :auth_fail
+        return (FTPEvent(ip, ts, :vsftpd, kind, uh, has_u, is_priv, Int32(0)), false)
+    elseif startswith(rest, "FTP response:")
+        if occursin("\"530 ", rest)
+            kind = occursin("anonymous", lowercase(rest)) ? :invalid_user : :auth_fail
+            return (FTPEvent(ip, ts, :vsftpd, kind, uh, has_u, is_priv, Int32(0)), false)
+        elseif occursin("\"421 ", rest)
+            return (FTPEvent(ip, ts, :vsftpd, :timeout, uh, has_u, is_priv, Int32(0)), false)
+        elseif occursin("\"500 ", rest) || occursin("\"502 ", rest) || occursin("\"550 ", rest) || occursin("\"553 ", rest)
+            return (FTPEvent(ip, ts, :vsftpd, :proto_abuse, uh, has_u, is_priv, Int32(0)), false)
+        end
+        return (nothing, true)
+    elseif occursin("Illegal PORT", rest) || occursin("refused", lowercase(rest))
+        return (FTPEvent(ip, ts, :vsftpd, :proto_abuse, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("TLS", rest) && (occursin("fail", lowercase(rest)) || occursin("error", lowercase(rest)))
+        return (FTPEvent(ip, ts, :vsftpd, :preauth_disconnect, uh, has_u, is_priv, Int32(0)), false)
+    end
+    return (nothing, true)
+end
+
+function _extract_proftpd_user(msg::AbstractString)::String
+    r = findfirst("USER ", msg)
+    r === nothing && return ""
+    tail = lstrip(SubString(msg, last(r) + 1))
+    stop = findfirst(c -> isspace(c) || c == ':' || c == '(' || c == ',', tail)
+    u = stop === nothing ? tail : SubString(tail, 1, prevind(tail, stop))
+    return String(strip(u))
+end
+
+function _parse_proftpd_body(ts::Float64, msg::AbstractString)::Tuple{Union{FTPEvent,Nothing},Bool}
+    ip = _extract_postfix_bracket_ip(msg)
+    ip === nothing && return (nothing, true)
+
+    user = _extract_proftpd_user(msg)
+    has_u = !isempty(user)
+    uh = has_u ? hash(lowercase(user)) : UInt64(0)
+    is_priv = has_u && _is_ftp_priv_or_anon(user)
+    low = lowercase(msg)
+
+    if occursin("login successful", low)
+        return (FTPEvent(ip, ts, :proftpd, :login_ok, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("no such user", low) || occursin("unknown user", low) || occursin("user not allowed", low)
+        return (FTPEvent(ip, ts, :proftpd, :invalid_user, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("login failed", low) || occursin("incorrect password", low) || occursin("authentication failed", low)
+        return (FTPEvent(ip, ts, :proftpd, :auth_fail, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("maximum login attempts", low) || occursin("refused port", low) || occursin("invalid command", low) || occursin("permission denied", low)
+        return (FTPEvent(ip, ts, :proftpd, :proto_abuse, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("timeout", low)
+        return (FTPEvent(ip, ts, :proftpd, :timeout, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("tls", low) && (occursin("fail", low) || occursin("abort", low))
+        return (FTPEvent(ip, ts, :proftpd, :preauth_disconnect, uh, has_u, is_priv, Int32(0)), false)
+    end
+    return (nothing, true)
+end
+
+function _parse_pureftpd_body(ts::Float64, msg::AbstractString)::Tuple{Union{FTPEvent,Nothing},Bool}
+    # Format: `(?@203.0.113.5) [WARNING] Authentication failed for user [admin]`
+    lp = findfirst('(', msg)
+    lp === nothing && return (nothing, true)
+    rp = findnext(')', msg, nextind(msg, lp))
+    rp === nothing && return (nothing, true)
+    inside = SubString(msg, nextind(msg, lp), prevind(msg, rp))
+    at = findlast('@', inside)
+    at === nothing && return (nothing, true)
+
+    sess_user = String(strip(SubString(inside, 1, prevind(inside, at))))
+    ip = _validate_ip(SubString(inside, nextind(inside, at)))
+    ip === nothing && return (nothing, false)
+
+    user = sess_user == "?" ? "" : sess_user
+    if isempty(user)
+        r = findfirst("for user [", msg)
+        if r !== nothing
+            tail = SubString(msg, last(r) + 1)
+            rb = findfirst(']', tail)
+            rb !== nothing && (user = String(strip(SubString(tail, 1, prevind(tail, rb)))))
+        end
+    end
+
+    has_u = !isempty(user)
+    uh = has_u ? hash(lowercase(user)) : UInt64(0)
+    is_priv = has_u && _is_ftp_priv_or_anon(user)
+    low = lowercase(msg)
+
+    if occursin("is now logged in", low)
+        return (FTPEvent(ip, ts, :pureftpd, :login_ok, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("can't login as anonymous", low) || occursin("sorry, anonymous", low) || occursin("unknown user", low)
+        return (FTPEvent(ip, ts, :pureftpd, :invalid_user, uh, has_u, is_priv || true, Int32(0)), false)
+    elseif occursin("authentication failed", low)
+        return (FTPEvent(ip, ts, :pureftpd, :auth_fail, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("too many authentication failures", low) || occursin("too many connections", low) || occursin("command not implemented", low)
+        return (FTPEvent(ip, ts, :pureftpd, :proto_abuse, uh, has_u, is_priv, Int32(0)), false)
+    elseif occursin("timeout", low)
+        return (FTPEvent(ip, ts, :pureftpd, :timeout, uh, has_u, is_priv, Int32(0)), false)
+    elseif sess_user == "?" && (occursin("logout", low) || occursin("connection closed", low))
+        return (FTPEvent(ip, ts, :pureftpd, :preauth_disconnect, UInt64(0), false, false, Int32(0)), false)
+    end
+    return (nothing, true)
+end
+
+"""
+Parse an FTP log line from `vsftpd` (native `/var/log/vsftpd.log` or syslog),
+`ProFTPD`, or `Pure-FTPd` (syslog / journald).
+Returns `(event::Union{FTPEvent,Nothing}, ignored::Bool)`.
+"""
+function parse_ftp_result(line::AbstractString; ref_year::Int=Dates.year(Dates.now(Dates.UTC)))::Tuple{Union{FTPEvent,Nothing},Bool}
+    # 1. Native vsftpd.log header (`Sun Dec 13 09:15:46 2026 [pid 123] ...`)
+    vs_hdr = _parse_vsftpd_native_header(line)
+    if vs_hdr !== nothing
+        ts, msg = vs_hdr
+        return _parse_vsftpd_body(ts, msg)
+    end
+
+    # 2. Syslog / journald header
+    hdr = parse_syslog_header(line; ref_year=ref_year)
+    hdr === nothing && return (nothing, false)
+    ts, tag, msg = hdr
+    ltag = lowercase(tag)
+
+    if startswith(ltag, "vsftpd")
+        return _parse_vsftpd_body(ts, msg)
+    elseif startswith(ltag, "proftpd")
+        return _parse_proftpd_body(ts, msg)
+    elseif startswith(ltag, "pure-ftpd") || startswith(ltag, "pureftpd")
+        return _parse_pureftpd_body(ts, msg)
+    end
+    return (nothing, true)
+end
+
+parse_ftp_line(line::AbstractString; kwargs...) = first(parse_ftp_result(line; kwargs...))
+
 """
 Unified dispatcher returning `(event::Union{ServiceEvent,Nothing}, ignored::Bool)`
-for `:auto`, `:combined`, `:caddy_json`, `:syslog_ssh`, or `:syslog_smtp`.
+for `:auto`, `:combined`, `:caddy_json`, `:syslog_ssh`, `:syslog_smtp`, `:syslog_ftp`, or `:vsftpd`.
 """
 function parse_service_line(
     line::AbstractString;
@@ -669,6 +895,8 @@ function parse_service_line(
         return parse_ssh_result(line; ref_year=ref_year)
     elseif format === :syslog_smtp
         return parse_smtp_result(line; ref_year=ref_year)
+    elseif format === :syslog_ftp || format === :vsftpd
+        return parse_ftp_result(line; ref_year=ref_year)
     else
         ev = parse_log_line(line; format=format)
         return (ev, false)

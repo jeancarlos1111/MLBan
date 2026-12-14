@@ -7,8 +7,8 @@ using ..Config: MetricsConfig
 
 export ServiceMetricsHandles, MetricsCollector,
        register_service_metrics!, inc_metric!, record_eval_metric!, record_member_ban!,
-       record_retrain_metric!, record_unban_metric!,
-       update_system_gauges!, update_service_gauges!,
+       record_retrain_metric!, record_unban_metric!, record_intel_hit!, record_alert_metric!,
+       update_intel_entries!, update_system_gauges!, update_service_gauges!,
        render_metrics, write_textfile_atomic,
        start_metrics_server!, stop_metrics_server!
 
@@ -41,6 +41,8 @@ struct ServiceMetricsHandles
     ban_robust::Prometheus.Counter
     ban_subnet::Prometheus.Counter
     ban_vote::Prometheus.Counter
+    ban_intel::Prometheus.Counter
+    ban_geoip::Prometheus.Counter
     ban_manual::Prometheus.Counter
     engine_mode::Prometheus.Gauge
     hybrid_alpha::Prometheus.Gauge
@@ -98,6 +100,9 @@ mutable struct MetricsCollector
     f_active_bans::Prometheus.Family
     f_unbans::Prometheus.Family
     f_f2b_errors::Prometheus.Family
+    f_intel_entries::Prometheus.Family
+    f_intel_hits::Prometheus.Family
+    f_alerts::Prometheus.Family
     # Per-service handles
     services::Dict{Symbol,ServiceMetricsHandles}
     # Embedded lightweight HTTP server
@@ -165,6 +170,9 @@ function MetricsCollector(cfg::MetricsConfig)
     f_active_bans     = Prometheus.Family{Prometheus.Gauge}("mlban_active_bans", "Currently active IP/CIDR bans in BanActuator", (:service,); registry=reg)
     f_unbans          = Prometheus.Family{Prometheus.Counter}("mlban_unbans_total", "Unban events by source (admin, fail2ban_hook, expired_ignored)", (:service, :source); registry=reg)
     f_f2b_errors      = Prometheus.Family{Prometheus.Counter}("mlban_fail2ban_errors_total", "Errors returned by fail2ban-client", (:service,); registry=reg)
+    f_intel_entries   = Prometheus.Family{Prometheus.Gauge}("mlban_intel_entries", "Number of IP/CIDR entries loaded per Threat Intel feed", (:feed,); registry=reg)
+    f_intel_hits      = Prometheus.Family{Prometheus.Counter}("mlban_intel_hits_total", "GeoIP and Threat Intel policy hits", (:service, :policy); registry=reg)
+    f_alerts          = Prometheus.Family{Prometheus.Counter}("mlban_alerts_total", "Alerts processed by channel and status", (:channel, :status); registry=reg)
 
     return MetricsCollector(
         cfg, reg,
@@ -173,6 +181,7 @@ function MetricsCollector(cfg::MetricsConfig)
         f_evaluations, f_eval_duration, f_anomaly_score, f_ensemble_bans, f_engine_mode, f_hybrid_alpha,
         f_warmup_rejected, f_buf_samples, f_buf_ips, f_buf_subnets, f_buf_max_share,
         f_retrains, f_retrain_dur, f_feedback, f_active_bans, f_unbans, f_f2b_errors,
+        f_intel_entries, f_intel_hits, f_alerts,
         Dict{Symbol,ServiceMetricsHandles}(),
         nothing, 0, Ref(false), nothing, ReentrantLock(),
     )
@@ -199,6 +208,8 @@ function register_service_metrics!(mc::MetricsCollector, service::Symbol)::Servi
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="robust")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="subnet")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="vote")),
+        Prometheus.labels(mc.f_ensemble_bans, (service=s, member="intel")),
+        Prometheus.labels(mc.f_ensemble_bans, (service=s, member="geoip")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="manual")),
         Prometheus.labels(mc.f_engine_mode, (service=s,)),
         Prometheus.labels(mc.f_hybrid_alpha, (service=s,)),
@@ -254,8 +265,29 @@ end
         Prometheus.inc(h.ban_subnet)
     elseif member === :vote
         Prometheus.inc(h.ban_vote)
+    elseif member === :intel
+        Prometheus.inc(h.ban_intel)
+    elseif member === :geoip
+        Prometheus.inc(h.ban_geoip)
     elseif member === :manual
         Prometheus.inc(h.ban_manual)
+    end
+    return nothing
+end
+
+function record_intel_hit!(mc::MetricsCollector, service::Symbol, policy::Symbol)
+    Prometheus.inc(Prometheus.labels(mc.f_intel_hits, (service=String(service), policy=String(policy))))
+    return nothing
+end
+
+function record_alert_metric!(mc::MetricsCollector, channel::Symbol, status::Symbol)
+    Prometheus.inc(Prometheus.labels(mc.f_alerts, (channel=String(channel), status=String(status))))
+    return nothing
+end
+
+function update_intel_entries!(mc::MetricsCollector, counts::AbstractDict{String,Int})
+    for (feed, n) in counts
+        Prometheus.set(Prometheus.labels(mc.f_intel_entries, (feed=feed,)), n)
     end
     return nothing
 end

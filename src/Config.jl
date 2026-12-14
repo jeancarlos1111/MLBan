@@ -2,11 +2,15 @@ module Config
 
 using TOML
 using ..Types: CIDRRange, SUPPORTED_SERVICES
+using ..ThreatIntel: IntelFeedSource, IntelPolicyConfig, default_intel_policy
+using ..Alerts: TelegramConfig, WebhookConfig, AlertsConfig, default_alerts_config
 
 export MLBanConfig, ServiceConfig, WindowsConfig, MLConfig, ActuatorConfig, EnsembleConfig,
-       DaemonConfig, MetricsConfig,
+       DaemonConfig, MetricsConfig, GeoIPConfig, IntelFeedSource, IntelPolicyConfig,
+       TelegramConfig, WebhookConfig, AlertsConfig,
        load_config, default_config, default_service_config, default_ensemble_config,
-       default_metrics_config, enabled_services
+       default_metrics_config, default_geoip_config, default_intel_policy, default_alerts_config,
+       enabled_services
 
 struct WindowsConfig
     short_window_sec::Float64
@@ -122,6 +126,12 @@ function default_ensemble_config(service::Symbol)::EnsembleConfig
             0.015f0, 0.35f0, 65536, false, 12,
             (10.0f0, 6.0f0, 8.0f0, 3.0f0), 8.0f0, 32.0f0,
         )
+    elseif service === :ftp
+        return EnsembleConfig(
+            true, 10, 0.20f0, 0.95f0, 0.95f0, 0.75f0, 2, 5, 3,
+            0.015f0, 0.35f0, 65536, false, 12,
+            (10.0f0, 6.0f0, 6.0f0, 3.0f0), 8.0f0, 32.0f0,
+        )
     else
         return EnsembleConfig(
             true, 10, 0.20f0, 0.95f0, 0.95f0, 0.75f0, 2, 5, 5,
@@ -186,14 +196,30 @@ function default_metrics_config(; enabled::Bool=false)::MetricsConfig
     return MetricsConfig(enabled, "127.0.0.1", 9108, "", true, true)
 end
 
+struct GeoIPConfig
+    enabled::Bool
+    country_db_path::String
+    asn_db_path::String
+end
+
+function default_geoip_config(; enabled::Bool=false)::GeoIPConfig
+    return GeoIPConfig(enabled, "", "")
+end
+
 struct MLBanConfig
     services::Dict{Symbol,ServiceConfig}
     daemon::DaemonConfig
     metrics::MetricsConfig
+    geoip::GeoIPConfig
+    intel::IntelPolicyConfig
+    alerts::AlertsConfig
 end
 
 MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig) =
-    MLBanConfig(services, daemon, default_metrics_config(; enabled=false))
+    MLBanConfig(services, daemon, default_metrics_config(; enabled=false), default_geoip_config(), default_intel_policy(), default_alerts_config())
+
+MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig, metrics::MetricsConfig) =
+    MLBanConfig(services, daemon, metrics, default_geoip_config(), default_intel_policy(), default_alerts_config())
 
 function enabled_services(cfg::MLBanConfig)::Vector{Symbol}
     out = Symbol[]
@@ -254,6 +280,20 @@ function default_service_config(service::Symbol; enabled::Bool=true)::ServiceCon
             MLConfig(0.90f0, 6, 40, 128, 256, 0.01f0, 100, 60, 2.5f0, 5.0f0, 0.04f0),
             ActuatorConfig(:dry_run, "mlban-smtp", 20, 0.98f0, 300.0, 3600.0, wl, 3600.0),
         )
+    elseif service === :ftp
+        return ServiceConfig(
+            :ftp,
+            enabled,
+            ["/var/log/vsftpd.log"],
+            String[],
+            String[],
+            :syslog_ftp,
+            100,
+            true,
+            WindowsConfig(30.0, 300.0, 900.0, 1800.0, 1.0, 256),
+            MLConfig(0.90f0, 5, 40, 128, 256, 0.01f0, 100, 60, 2.5f0, 5.0f0, 0.04f0),
+            ActuatorConfig(:dry_run, "mlban-ftp", 20, 0.98f0, 300.0, 3600.0, wl, 3600.0),
+        )
     else
         throw(ArgumentError("Unsupported service: $service (expected one of $SUPPORTED_SERVICES)"))
     end
@@ -264,6 +304,7 @@ function default_config()::MLBanConfig
         :http => default_service_config(:http; enabled=true),
         :ssh  => default_service_config(:ssh; enabled=true),
         :smtp => default_service_config(:smtp; enabled=true),
+        :ftp  => default_service_config(:ftp; enabled=false),
     )
     daemon = DaemonConfig("/tmp/mlban.sock", "data/mlban.sqlite", "data/models", 30.0)
     return MLBanConfig(services, daemon)
@@ -283,7 +324,25 @@ function _parse_format(s::AbstractString)::Symbol
     low == "caddy_json" && return :caddy_json
     low == "syslog_ssh" && return :syslog_ssh
     low == "syslog_smtp" && return :syslog_smtp
+    low == "syslog_ftp" && return :syslog_ftp
+    low == "vsftpd" && return :vsftpd
     throw(ArgumentError("Unsupported log format: $s"))
+end
+
+function _parse_intel_mode(s::AbstractString)::Symbol
+    low = lowercase(strip(s))
+    low == "enrich" && return :enrich
+    low == "hybrid" && return :hybrid
+    low == "block" && return :block
+    throw(ArgumentError("Unsupported intel mode: $s (expected 'enrich', 'hybrid', or 'block')"))
+end
+
+function _parse_webhook_format(s::AbstractString)::Symbol
+    low = lowercase(strip(s))
+    low == "json" && return :json
+    low == "slack" && return :slack
+    low == "discord" && return :discord
+    throw(ArgumentError("Unsupported webhook format: $s (expected 'json', 'slack', or 'discord')"))
 end
 
 function _merge_windows(base::WindowsConfig, d::AbstractDict)::WindowsConfig
@@ -418,12 +477,12 @@ function load_config(path::AbstractString)::MLBanConfig
 
     services_raw = get(raw, "services", nothing)
     (services_raw isa AbstractDict && !isempty(services_raw)) ||
-        throw(ArgumentError("Configuration must define at least one [services.<http|ssh|smtp>] section"))
+        throw(ArgumentError("Configuration must define at least one [services.<http|ssh|smtp|ftp>] section"))
 
     services = Dict{Symbol,ServiceConfig}()
     for (svc_key, svc_dict) in services_raw
         svc_sym = Symbol(lowercase(strip(string(svc_key))))
-        svc_sym in SUPPORTED_SERVICES || throw(ArgumentError("Unsupported service '$svc_key' (supported: http, ssh, smtp)"))
+        svc_sym in SUPPORTED_SERVICES || throw(ArgumentError("Unsupported service '$svc_key' (supported: http, ssh, smtp, ftp)"))
         svc_dict isa AbstractDict || throw(ArgumentError("[services.$svc_key] must be a table"))
 
         base_sc = default_service_config(svc_sym; enabled=true)
@@ -482,7 +541,101 @@ function load_config(path::AbstractString)::MLBanConfig
         default_metrics_config(; enabled=false)
     end
 
-    return MLBanConfig(services, daemon, metrics)
+    g_raw = get(raw, "geoip", nothing)
+    geoip = if g_raw isa AbstractDict
+        GeoIPConfig(
+            Bool(get(g_raw, "enabled", false)),
+            strip(string(get(g_raw, "country_db_path", ""))),
+            strip(string(get(g_raw, "asn_db_path", ""))),
+        )
+    else
+        default_geoip_config()
+    end
+
+    i_raw = get(raw, "intel", nothing)
+    intel = if i_raw isa AbstractDict
+        base_i = default_intel_policy(; enabled=true)
+        mode = haskey(i_raw, "mode") ? _parse_intel_mode(string(i_raw["mode"])) : base_i.mode
+        feeds = IntelFeedSource[]
+        for (idx, f_item) in enumerate(get(i_raw, "feeds", Any[]))
+            f_item isa AbstractDict || continue
+            fname = strip(string(get(f_item, "name", "feed_$(idx)")))
+            furl = strip(string(get(f_item, "url", "")))
+            fpath = strip(string(get(f_item, "path", "")))
+            (!isempty(furl) || !isempty(fpath)) && push!(feeds, IntelFeedSource(fname, furl, fpath))
+        end
+        for (idx, p_str) in enumerate(get(i_raw, "paths", Any[]))
+            p = strip(string(p_str))
+            !isempty(p) && push!(feeds, IntelFeedSource("local_$(idx)", "", p))
+        end
+        hr = Set{String}(uppercase(strip(string(c))) for c in get(i_raw, "high_risk_countries", Any[]) if !isempty(strip(string(c))))
+        bl = Set{String}(uppercase(strip(string(c))) for c in get(i_raw, "blocked_countries", Any[]) if !isempty(strip(string(c))))
+        IntelPolicyConfig(
+            Bool(get(i_raw, "enabled", false)),
+            mode,
+            strip(string(get(i_raw, "cache_dir", base_i.cache_dir))),
+            max(1, Int(get(i_raw, "refresh_interval_minutes", base_i.refresh_interval_minutes))),
+            max(1.0, Float64(get(i_raw, "timeout_sec", base_i.timeout_sec))),
+            clamp(Float32(get(i_raw, "feed_score_boost", base_i.feed_score_boost)), 0.0f0, 1.0f0),
+            Bool(get(i_raw, "ban_on_bad_event", base_i.ban_on_bad_event)),
+            clamp(Float32(get(i_raw, "country_score_boost", base_i.country_score_boost)), 0.0f0, 1.0f0),
+            hr,
+            bl,
+            feeds,
+        )
+    else
+        default_intel_policy()
+    end
+
+    a_raw = get(raw, "alerts", nothing)
+    alerts = if a_raw isa AbstractDict
+        base_a = default_alerts_config(; enabled=false)
+        ev_set = if haskey(a_raw, "events")
+            Set{Symbol}(Symbol(lowercase(strip(string(e)))) for e in a_raw["events"])
+        else
+            base_a.events
+        end
+        tg_raw = get(a_raw, "telegram", Dict{String,Any}())
+        tg = TelegramConfig(
+            Bool(get(tg_raw, "enabled", false)),
+            strip(string(get(tg_raw, "bot_token", ""))),
+            strip(string(get(tg_raw, "chat_id", ""))),
+            Int(get(tg_raw, "thread_id", 0)),
+            max(1.0, Float64(get(tg_raw, "timeout_sec", 5.0))),
+        )
+        whs = WebhookConfig[]
+        for (idx, w_item) in enumerate(get(a_raw, "webhooks", Any[]))
+            w_item isa AbstractDict || continue
+            hdrs = Dict{String,String}()
+            if haskey(w_item, "headers") && w_item["headers"] isa AbstractDict
+                for (k, v) in w_item["headers"]
+                    hdrs[string(k)] = string(v)
+                end
+            end
+            fmt = haskey(w_item, "format") ? _parse_webhook_format(string(w_item["format"])) : :json
+            push!(whs, WebhookConfig(
+                strip(string(get(w_item, "name", "webhook_$(idx)"))),
+                Bool(get(w_item, "enabled", true)),
+                strip(string(get(w_item, "url", ""))),
+                fmt,
+                hdrs,
+                max(1.0, Float64(get(w_item, "timeout_sec", 5.0))),
+            ))
+        end
+        AlertsConfig(
+            Bool(get(a_raw, "enabled", false)),
+            ev_set,
+            max(0.0, Float64(get(a_raw, "dedup_window_sec", base_a.dedup_window_sec))),
+            max(0, Int(get(a_raw, "max_alerts_per_minute", base_a.max_alerts_per_minute))),
+            max(0, Int(get(a_raw, "max_retries", base_a.max_retries))),
+            tg,
+            whs,
+        )
+    else
+        default_alerts_config()
+    end
+
+    return MLBanConfig(services, daemon, metrics, geoip, intel, alerts)
 end
 
 end # module Config

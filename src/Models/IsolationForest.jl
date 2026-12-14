@@ -96,9 +96,29 @@ const SMTP_SCALE_FLOORS = (
     0.50f0,  # 16: multi_proto_flag
 )
 
+const FTP_SCALE_FLOORS = (
+    0.30f0,  # 1: event_rate_short
+    0.05f0,  # 2: event_rate_med
+    1.5f0,   # 3: burst_ratio
+    0.5f0,   # 4: ip_vs_global_rate_ratio
+    0.25f0,  # 5: auth_fail_ratio
+    0.20f0,  # 6: invalid_user_ratio
+    0.25f0,  # 7: unique_user_ratio
+    0.80f0,  # 8: user_entropy
+    0.25f0,  # 9: priv_anon_target_ratio
+    0.25f0,  # 10: preauth_disconnect_ratio
+    0.20f0,  # 11: protocol_abuse_ratio
+    0.35f0,  # 12: zero_success_flag
+    500.0f0, # 13: iat_mean_ms
+    0.30f0,  # 14: iat_cv
+    0.20f0,  # 15: timeout_ratio
+    1.5f0,   # 16: port_churn_log
+)
+
 @inline function scale_floors_for(service::Symbol)::NTuple{NUM_FEATURES,Float32}
     service === :ssh && return SSH_SCALE_FLOORS
     service === :smtp && return SMTP_SCALE_FLOORS
+    service === :ftp && return FTP_SCALE_FLOORS
     return HTTP_SCALE_FLOORS
 end
 

@@ -32,6 +32,8 @@ function robust_reason(rs::RobustSignals, service::Symbol, cfg::EnsembleConfig):
         ("fails_long", "distinct_failed_users_long", "invalid_users_long", "fails_per_min_long")
     elseif service === :smtp
         ("sasl_fails_long", "distinct_failed_accts_long", "rcpt_5xx_long", "fails_per_min_long")
+    elseif service === :ftp
+        ("ftp_fails_long", "distinct_failed_users_long", "invalid_or_abuse_long", "fails_per_min_long")
     else
         ("err_4xx_long", "distinct_404_long", "err_5xx_slow_long", "bad_per_min_long")
     end

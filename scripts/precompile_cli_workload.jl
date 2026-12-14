@@ -34,10 +34,14 @@ try
         ["--socket", sock_path, "ping"],
         ["--socket", sock_path, "status", "--service", "ssh"],
         ["--socket", sock_path, "recent", "10", "--service", "smtp"],
+        ["--socket", sock_path, "explain", "203.0.113.10"],
+        ["--socket", sock_path, "explain", "203.0.113.10", "--json"],
         ["--socket", sock_path, "ban", "203.0.113.10", "--service", "http"],
         ["--socket", sock_path, "unban", "203.0.113.10", "--service", "http"],
         ["--socket", sock_path, "notify-unban", "203.0.113.10", "--service", "ssh"],
         ["--socket", sock_path, "retrain", "--service", "all"],
+        ["--socket", sock_path, "intel-reload"],
+        ["--socket", sock_path, "alert-test"],
     )
         CLI.run_cli(args; io=devnull, err_io=devnull)
     end

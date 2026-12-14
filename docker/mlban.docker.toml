@@ -102,3 +102,47 @@ warmup_samples = 10
 
 [services.smtp.actuator]
 jail_name = "mlban-smtp"
+
+[services.ftp]
+enabled = true
+paths = ["/var/log/vsftpd.log"]
+format = "syslog_ftp"
+poll_interval_ms = 40
+start_at_end = false
+
+[services.ftp.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 0.1
+max_events_per_ip = 256
+
+[services.ftp.ml]
+ban_threshold = 0.88
+min_requests_to_score = 5
+min_feedback_for_supervised = 20
+warmup_samples = 10
+
+[services.ftp.actuator]
+jail_name = "mlban-ftp"
+
+[intel]
+enabled = true
+mode = "hybrid"
+ban_on_bad_event = true
+paths = ["/tmp/mlban_e2e_feed.txt"]
+
+[alerts]
+enabled = true
+events = ["ban", "circuit_break", "poison_guard"]
+dedup_window_sec = 5.0
+max_alerts_per_minute = 50
+max_retries = 1
+
+[[alerts.webhooks]]
+name = "e2e-webhook"
+enabled = true
+url = "http://127.0.0.1:19109/alert"
+format = "json"
+timeout_sec = 3.0
