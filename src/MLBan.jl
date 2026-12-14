@@ -1,0 +1,182 @@
+module MLBan
+
+using PrecompileTools
+
+include("Types.jl")
+include("Config.jl")
+include("Tailer.jl")
+include("Parser.jl")
+include("Features.jl")
+include("SubnetAggregator.jl")
+include("Models/TrainingBuffer.jl")
+include("Models/IsolationForest.jl")
+include("Models/SupervisedModel.jl")
+include("Models/RobustDetector.jl")
+include("Models/SubnetDetector.jl")
+include("Models/HybridEngine.jl")
+include("Storage.jl")
+include("Actuator.jl")
+include("ControlSocket.jl")
+include("Metrics.jl")
+include("Daemon.jl")
+include("CLI.jl")
+
+using .Types
+using .Config
+using .Tailer
+using .Parser
+using .Features
+using .SubnetAggregator
+using .TrainingBuffer
+using .IsolationForest
+using .SupervisedModel
+using .RobustDetector
+using .SubnetDetector
+using .HybridEngine
+using .Storage
+using .Actuator
+using .ControlSocket
+using .Metrics
+using .Daemon
+using .CLI
+
+export Types, Config, Tailer, Parser, Features, SubnetAggregator, TrainingBuffer,
+       IsolationForest, SupervisedModel, RobustDetector, SubnetDetector, HybridEngine, Storage, Actuator, ControlSocket, Metrics, Daemon, CLI,
+       MLBanConfig, ServiceConfig, load_config, default_config, default_service_config, enabled_services,
+       ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_line!,
+       run_cli, run_daemon
+
+function _default_config_path()::String
+    env_cfg = get(ENV, "MLBAN_CONFIG", "")
+    !isempty(env_cfg) && return env_cfg
+    isfile("/etc/mlban/mlban.toml") && return "/etc/mlban/mlban.toml"
+    rel_cfg = joinpath(dirname(Sys.BINDIR), "config", "mlban.toml")
+    isfile(rel_cfg) && return rel_cfg
+    return joinpath(@__DIR__, "..", "config", "mlban.toml")
+end
+
+"""
+Pure-Julia daemon entrypoint (`mlband`). Blocks until SIGINT/SIGTERM.
+"""
+function run_daemon(args::AbstractVector{<:AbstractString}=ARGS)::Int
+    cfg_path = _default_config_path()
+    i = 1
+    while i <= length(args)
+        tok = String(args[i])
+        if (tok == "-c" || tok == "--config") && i < length(args)
+            cfg_path = String(args[i + 1])
+            i += 2
+        elseif startswith(tok, "--config=")
+            cfg_path = String(SubString(tok, 10))
+            i += 1
+        elseif !startswith(tok, "-") && i == 1
+            cfg_path = tok
+            i += 1
+        else
+            i += 1
+        end
+    end
+
+    cfg = load_config(cfg_path)
+    daemon = MLBanDaemon(cfg)
+    start_daemon!(daemon)
+    try
+        while daemon.running[]
+            sleep(0.5)
+        end
+    catch e
+        if !(e isa InterruptException)
+            rethrow(e)
+        end
+    finally
+        stop_daemon!(daemon)
+    end
+    return 0
+end
+
+"""
+Entrypoint for `PackageCompiler.create_app` CLI executable (`bin/mlban`).
+Also dispatches to daemon mode if first arg is `--daemon`.
+"""
+function julia_main()::Cint
+    if !isempty(ARGS) && ARGS[1] == "--daemon"
+        return Cint(run_daemon(ARGS[2:end]))
+    end
+    return Cint(run_cli(ARGS))
+end
+
+"""
+Entrypoint for `PackageCompiler.create_app` daemon executable (`bin/mlband`).
+"""
+function julia_main_daemon()::Cint
+    return Cint(run_daemon(ARGS))
+end
+
+@setup_workload begin
+    using JSON3
+    http_line = """203.0.113.10 - - [12/Dec/2026:21:45:59 +0000] "GET /index.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0" 0.012"""
+    ssh_line  = """2026-12-13T09:15:46Z host sshd[100]: Failed password for invalid user admin from 203.0.113.20 port 44122 ssh2"""
+    smtp_line = """2026-12-13T09:15:46Z host postfix/smtpd[200]: warning: unknown[203.0.113.30]: SASL LOGIN authentication failed: UGFzc3dvcmQ6"""
+    def = default_config()
+    @compile_workload begin
+        e_http, _ = parse_service_line(http_line; format=:combined)
+        e_ssh, _  = parse_service_line(ssh_line; format=:syslog_ssh)
+        e_smtp, _ = parse_service_line(smtp_line; format=:syslog_smtp)
+
+        if e_http !== nothing
+            st_h = SlidingWindowStore(def.services[:http].windows; service=:http)
+            for i in 1:16
+                eh = LogEntry(e_http.ip, e_http.timestamp + i * 0.2, e_http.method, e_http.path, e_http.query_length, e_http.status, e_http.bytes_sent, e_http.request_time_ms, e_http.user_agent_hash, e_http.has_user_agent)
+                ingest!(st_h, eh, 15)
+            end
+            fv = extract_features(st_h, e_http.ip, e_http.timestamp + 4.0)
+            if fv !== nothing
+                if_m = fit_isolation_forest([fv for _ in 1:16]; service=:http, n_trees=16, sample_size=16)
+                anomaly_score(if_m, fv)
+            end
+        end
+
+        if e_ssh !== nothing
+            st_s = SlidingWindowStore(def.services[:ssh].windows; service=:ssh)
+            for i in 1:6
+                es = SSHEvent(e_ssh.ip, e_ssh.timestamp + i * 5.0, e_ssh.kind, e_ssh.user_hash, e_ssh.has_user, e_ssh.is_root, e_ssh.src_port)
+                ingest!(st_s, es, 5)
+            end
+            extract_features(st_s, e_ssh.ip, e_ssh.timestamp + 35.0)
+        end
+
+        if e_smtp !== nothing
+            st_m = SlidingWindowStore(def.services[:smtp].windows; service=:smtp)
+            for i in 1:6
+                em = SMTPEvent(e_smtp.ip, e_smtp.timestamp + i * 5.0, e_smtp.daemon, e_smtp.kind, e_smtp.account_hash, e_smtp.has_account)
+                ingest!(st_m, em, 5)
+            end
+            extract_features(st_m, e_smtp.ip, e_smtp.timestamp + 35.0)
+        end
+
+        # Precompile ControlSocket JSON + CLI arg parsing + multi-service command dispatch
+        req = JSON3.read("""{"cmd":"ping"}""", Dict{String,Any})
+        JSON3.write(Dict{String,Any}("ok" => true, "pong" => true, "req" => req))
+        JSON3.pretty(devnull, Dict{String,Any}("ok" => true, "pong" => true))
+        CLI.parse_cli_args(["status", "--service", "ssh"])
+        CLI.parse_cli_args(["unban", "203.0.113.1", "--service", "ssh"])
+        CLI.parse_cli_args(["notify-unban", "203.0.113.1", "--service", "smtp"])
+
+        pc_svcs = Dict{Symbol,ServiceConfig}()
+        for s in (:http, :ssh, :smtp)
+            sc = def.services[s]
+            pc_svcs[s] = ServiceConfig(s, true, String[], String[], String[], sc.format, 100, true, sc.windows, sc.ml, sc.actuator)
+        end
+        pc_cfg = MLBanConfig(pc_svcs, DaemonConfig("/tmp/mlban_pc.sock", ":memory:", "/tmp/mlban_pc_models", 30.0))
+        d = MLBanDaemon(pc_cfg)
+        handle_control_command!(d, Dict{String,Any}("cmd" => "ping"))
+        handle_control_command!(d, Dict{String,Any}("cmd" => "status"))
+        handle_control_command!(d, Dict{String,Any}("cmd" => "recent", "limit" => 5))
+        handle_control_command!(d, Dict{String,Any}("cmd" => "ban", "service" => "ssh", "ip" => "203.0.113.1"))
+        handle_control_command!(d, Dict{String,Any}("cmd" => "unban", "service" => "ssh", "ip" => "203.0.113.1"))
+        handle_control_command!(d, Dict{String,Any}("cmd" => "notify-unban", "service" => "ssh", "ip" => "203.0.113.1"))
+        Storage.close_store!(d.storage)
+    end
+end
+
+end # module MLBan

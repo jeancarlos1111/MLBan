@@ -1,0 +1,150 @@
+# MLBan Multi-Service Configuration (HTTP + SSH + SMTP)
+
+[daemon]
+socket_path = "/tmp/mlban.sock"
+db_path = "data/mlban.sqlite"
+model_dir = "data/models"
+gc_interval_sec = 30.0
+
+[metrics]
+enabled = true
+host = "127.0.0.1"                # Loopback-only by default
+port = 9108
+textfile_path = ""                # Optional atomic .prom file for node_exporter
+collect_process = true            # ProcessCollector (/proc/self CPU, RSS, FDs)
+collect_gc = true                 # GCCollector (Julia GC stats)
+
+# Shared defaults inherited by every enabled service unless overridden below
+[defaults.actuator]
+mode = "dry-run"                  # "dry-run" or "fail2ban"
+max_bans_per_minute = 30
+circuit_breaker_override_score = 0.98
+ban_cooldown_sec = 300.0
+fail2ban_bantime_sec = 3600.0     # Must match fail2ban jail `bantime`
+unban_immunity_sec = 3600.0
+whitelist = [
+    "127.0.0.1/8",
+    "::1/128",
+]
+
+[defaults.ml]
+if_n_trees = 128
+if_sample_size = 256
+if_contamination = 0.01
+retrain_interval_minutes = 60
+fp_sample_weight = 2.5
+# Anti-poisoning defaults (balanced for gradual traffic adaptation without drift/FPs)
+poison_admit_score = 0.55
+poison_per_ip_cap = 16
+poison_per_subnet_cap = 64
+normal_buffer_size = 4096
+anchor_fraction = 0.25
+retrain_trim_fraction = 0.02
+max_retrain_drift = 1.5
+canary_min_recall = 0.90
+poison_feedback_per_ip_cap = 8
+
+[defaults.ensemble]
+enabled = true
+subspace_k = 10
+max_sup_suppression = 0.20
+robust_threshold = 0.95
+subnet_threshold = 0.95
+vote_threshold = 0.75
+vote_k = 2
+nat_guard_max_fails = 5
+threshold_jitter = 0.015          # Anti-oracle deterministic per-IP threshold jitter
+ban_jitter_sec = 0.35             # Anti-oracle async ban delay (seconds)
+max_subnets = 65536
+subnet_ban_cidr = false           # Set true to escalate severe /24 or /48 botnets to CIDR ban
+subnet_ban_cidr_min_bad_ips = 12
+
+# ---------------------------------------------------------------------------
+# 1. HTTP / HTTPS Service (Nginx, Apache Combined, Caddy JSON)
+# ---------------------------------------------------------------------------
+[services.http]
+enabled = true
+paths = ["/var/log/nginx/access.log"]
+journal_units = []
+format = "auto"                   # "auto" | "combined" | "caddy_json"
+poll_interval_ms = 100
+start_at_end = true
+
+[services.http.windows]
+short_window_sec = 10.0
+medium_window_sec = 60.0
+long_window_sec = 300.0
+ip_ttl_sec = 600.0
+eval_cooldown_sec = 1.0
+max_events_per_ip = 512
+
+[services.http.ml]
+ban_threshold = 0.92
+min_requests_to_score = 15
+min_feedback_for_supervised = 50
+warmup_samples = 200
+flash_crowd_rate_multiplier = 3.0
+flash_crowd_threshold_boost = 0.05
+
+[services.http.actuator]
+jail_name = "mlban-http"
+
+# ---------------------------------------------------------------------------
+# 2. SSH Service (OpenSSH via /var/log/auth.log, /var/log/secure or journald)
+# ---------------------------------------------------------------------------
+[services.ssh]
+enabled = true
+paths = ["/var/log/auth.log"]
+# Optional systemd-journald units (e.g. ["ssh.service", "sshd.service"])
+journal_units = []
+format = "syslog_ssh"
+poll_interval_ms = 100
+start_at_end = true
+
+[services.ssh.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0         # 5-min window catches low-and-slow password spraying
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 1.0
+max_events_per_ip = 256
+
+[services.ssh.ml]
+ban_threshold = 0.90
+min_requests_to_score = 5
+min_feedback_for_supervised = 40
+warmup_samples = 100
+
+[services.ssh.actuator]
+jail_name = "mlban-ssh"
+max_bans_per_minute = 20
+
+# ---------------------------------------------------------------------------
+# 3. SMTP / Mail Service (Postfix + Dovecot via /var/log/mail.log or journald)
+# ---------------------------------------------------------------------------
+[services.smtp]
+enabled = true
+paths = ["/var/log/mail.log"]
+# Optional systemd-journald units (e.g. ["postfix.service", "dovecot.service"])
+journal_units = []
+format = "syslog_smtp"
+poll_interval_ms = 100
+start_at_end = true
+
+[services.smtp.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 1.0
+max_events_per_ip = 256
+
+[services.smtp.ml]
+ban_threshold = 0.90
+min_requests_to_score = 6
+min_feedback_for_supervised = 40
+warmup_samples = 100
+
+[services.smtp.actuator]
+jail_name = "mlban-smtp"
+max_bans_per_minute = 20

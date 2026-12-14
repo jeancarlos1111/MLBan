@@ -1,0 +1,102 @@
+name: Build & Publish Standalone Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 0.1.0, defaults to Project.toml version)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ github.event.inputs.version }}" ]]; then
+            VER="${{ github.event.inputs.version }}"
+          else
+            VER="$(awk -F'"' '/^version =/{print $2; exit}' Project.toml)"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build standalone binary & verify zero-Julia smoke test
+        run: |
+          docker buildx build \
+            -f docker/Dockerfile.build \
+            --build-arg MLBAN_VERSION="${{ steps.meta.outputs.version }}" \
+            --build-arg CPU_TARGET=generic \
+            --target smoke-test \
+            .
+
+      - name: Export release tarball & checksum
+        run: |
+          mkdir -p dist
+          docker buildx build \
+            -f docker/Dockerfile.build \
+            --build-arg MLBAN_VERSION="${{ steps.meta.outputs.version }}" \
+            --build-arg CPU_TARGET=generic \
+            --target export \
+            --output type=local,dest=./dist \
+            .
+          ls -lh dist/
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mlban-linux-${{ matrix.arch }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS
+        run: |
+          cd release-assets
+          cat SHA256SUMS-*.txt > SHA256SUMS
+          rm -f SHA256SUMS-*.txt
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/*.tar.gz
+            release-assets/SHA256SUMS
+

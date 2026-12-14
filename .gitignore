@@ -1,0 +1,8 @@
+dist/
+build/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sock
+*.jls
+Manifest.toml

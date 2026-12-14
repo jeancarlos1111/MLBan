@@ -1,0 +1,6 @@
+services:
+  mlban-test:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.test
+    container_name: mlban-e2e-test

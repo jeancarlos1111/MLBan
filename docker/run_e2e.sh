@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+echo "=== [1/4] Running Julia Multi-Service Unit Tests, Behavior Regressions & Latency Benchmark ==="
+MLBAN_BENCH=1 julia --project=/tmp/mlban-test-env /app/test/runtests.jl
+
+echo "=== [2/4] Starting Nginx & fail2ban (mlban-http, mlban-ssh, mlban-smtp) ==="
+rm -f /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /tmp/mlban.sock /tmp/mlban_e2e.sqlite
+touch /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log
+nginx
+fail2ban-server -b -s /var/run/fail2ban/fail2ban.sock -p /var/run/fail2ban/fail2ban.pid -x
+
+for _ in $(seq 1 30); do
+    if fail2ban-client ping >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.2
+done
+fail2ban-client status mlban-http
+fail2ban-client status mlban-ssh
+fail2ban-client status mlban-smtp
+
+echo "=== [3/4] Starting MLBan Multi-Service Daemon & Verifying Zero-JIT CLI ==="
+/app/bin/mlband --config /app/docker/mlban.docker.toml >/tmp/mlband.log 2>&1 &
+DAEMON_PID=$!
+trap 'kill ${DAEMON_PID} 2>/dev/null || true; fail2ban-client stop 2>/dev/null || true; nginx -s stop 2>/dev/null || true' EXIT
+
+for _ in $(seq 1 120); do
+    if [[ -S /tmp/mlban.sock ]]; then
+        break
+    fi
+    sleep 0.25
+done
+[[ -S /tmp/mlban.sock ]] || { echo "Daemon socket failed to appear"; cat /tmp/mlband.log; exit 1; }
+
+/app/bin/mlban ping
+/app/bin/mlban status
+
+echo "=== [4/4] Live Multi-Service (HTTP + SSH + SMTP) Traffic, Dedup & Bantime Expiration ==="
+python3 - <<'PY'
+import datetime, json, re, subprocess, time, urllib.request
+
+def wait_until(fn, timeout=10.0, interval=0.15, msg="condition timed out"):
+    deadline = time.monotonic() + timeout
+    while True:
+        val = fn()
+        if val:
+            return val
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"Timeout ({timeout}s): {msg}\nDaemon log:\n" + open("/tmp/mlband.log").read())
+        time.sleep(interval)
+
+def hit_http(ip, path, ua="Mozilla/5.0 (Linux) Chrome/120"):
+    req = urllib.request.Request(
+        f"http://127.0.0.1:8080{path}",
+        headers={"X-Forwarded-For": ip, "User-Agent": ua},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=2) as r:
+            r.read()
+    except urllib.error.HTTPError:
+        pass
+
+def append_lines(path, lines):
+    with open(path, "a", encoding="utf-8") as fh:
+        for ln in lines:
+            fh.write(ln + "\n")
+        fh.flush()
+
+def iso_now(offset_sec=0):
+    dt = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=offset_sec)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def mlban(*args):
+    out = subprocess.check_output(["/app/bin/mlban", *args], text=True)
+    return json.loads(out)
+
+def f2b_banned_ips(jail):
+    out = subprocess.check_output(["fail2ban-client", "status", jail], text=True)
+    m = re.search(r"Banned IP list:\s*(.*)", out)
+    if not m:
+        return []
+    return [tok for tok in m.group(1).strip().split() if tok]
+
+# 1. Warmup all 3 services simultaneously with benign traffic (H3: zero false positives!)
+paths = ["/", "/api/items"]
+for round_idx in range(14):
+    for ip_i in range(1, 21):
+        hit_http(f"198.51.100.{ip_i}", paths[round_idx % 2])
+    time.sleep(0.03)
+
+ssh_warm = []
+smtp_warm = []
+for ip_i in range(1, 13):
+    for k in range(6):
+        ts = iso_now(-30 + k * 2)
+        ssh_warm.append(f"{ts} srv sshd[100]: Accepted publickey for dev{ip_i} from 198.51.101.{ip_i} port {50000+k} ssh2")
+        smtp_warm.append(f"{ts} mx dovecot[200]: imap-login: Login: user=<u{ip_i}@example.com>, method=PLAIN, rip=198.51.102.{ip_i}, lip=10.0.0.1")
+append_lines("/var/log/auth.log", ssh_warm)
+append_lines("/var/log/mail.log", smtp_warm)
+
+wait_until(
+    lambda: all(mlban("status")["services"][s]["engine_mode"] != "warming_up" for s in ("http", "ssh", "smtp")),
+    timeout=10.0,
+    msg="Not all 3 services finished warmup",
+)
+
+st = mlban("status")
+print("After multi-service warmup:", json.dumps(st, indent=2))
+assert st["total_bans"] == 0 and st["active_bans"] == 0, f"Benign warmup caused false positives: {st}"
+for jail in ("mlban-http", "mlban-ssh", "mlban-smtp"):
+    assert f2b_banned_ips(jail) == [], f"Unexpected ban in {jail} after warmup"
+
+# 2. Launch 3 protocol-specific attacks from 3 distinct IPs:
+#    - HTTP L7 404 cache-busting flood: 203.0.113.66 -> mlban-http
+#    - SSH password spraying:           203.0.113.67 -> mlban-ssh
+#    - SMTP SASL + 550 harvesting:      203.0.113.68 -> mlban-smtp
+http_atk = "203.0.113.66"
+ssh_atk  = "203.0.113.67"
+smtp_atk = "203.0.113.68"
+
+for i in range(60):
+    hit_http(http_atk, f"/missing?rnd={i}&payload={'a'*40}", ua="")
+
+ts_now = iso_now()
+append_lines("/var/log/auth.log", [
+    f"{ts_now} srv sshd[300]: Failed password for invalid user {u} from {ssh_atk} port {41000+i} ssh2"
+    for i, u in enumerate(["root", "admin", "git", "postgres", "deploy", "ubuntu", "oracle", "backup"])
+])
+append_lines("/var/log/mail.log", [
+    f"{ts_now} mx postfix/smtpd[400]: warning: bot[{smtp_atk}]: SASL LOGIN authentication failed: UGFzcw==, sasl_username={a}@example.com"
+    if i % 2 == 0 else
+    f"{ts_now} mx postfix/smtpd[400]: NOQUEUE: reject: RCPT from bot[{smtp_atk}]: 550 5.1.1 <{a}@example.com>: User unknown; to=<{a}@example.com>"
+    for i, a in enumerate(["info", "admin", "ceo", "sales", "hr", "billing", "support", "it"])
+])
+
+wait_until(lambda: http_atk in f2b_banned_ips("mlban-http"), timeout=8.0, msg="HTTP attacker not in mlban-http")
+wait_until(lambda: ssh_atk  in f2b_banned_ips("mlban-ssh"),  timeout=8.0, msg="SSH attacker not in mlban-ssh")
+wait_until(lambda: smtp_atk in f2b_banned_ips("mlban-smtp"), timeout=8.0, msg="SMTP attacker not in mlban-smtp")
+
+# Verify strict jail isolation: each attacker is ONLY in its own service's jail!
+assert f2b_banned_ips("mlban-http") == [http_atk]
+assert f2b_banned_ips("mlban-ssh")  == [ssh_atk]
+assert f2b_banned_ips("mlban-smtp") == [smtp_atk]
+print("Confirmed all 3 protocol attackers isolated in mlban-http, mlban-ssh, and mlban-smtp!")
+
+# 3. H2 exact dedup on SSH unban via CLI (`mlban unban 203.0.113.67 --service ssh`)
+ub_ssh = mlban("unban", ssh_atk, "--service", "ssh")
+print("CLI SSH unban:", ub_ssh)
+assert ub_ssh["ok"] and ub_ssh["feedback_recorded"] == 1
+wait_until(lambda: ssh_atk not in f2b_banned_ips("mlban-ssh"), timeout=5.0, msg="SSH attacker still in mlban-ssh")
+time.sleep(0.4)
+st_after_ub = mlban("status")
+assert st_after_ub["services"]["ssh"]["feedback_fp"] == 1
+assert st_after_ub["services"]["http"]["feedback_fp"] == 0
+assert st_after_ub["services"]["smtp"]["feedback_fp"] == 0
+
+# 4. Manual direct `fail2ban-client set mlban-smtp unbanip` before bantime=5s expires -> SMTP feedback_fp == 1
+hook_ip = "203.0.113.77"
+mlban("ban", hook_ip, "--service", "smtp")
+wait_until(lambda: hook_ip in f2b_banned_ips("mlban-smtp"), timeout=5.0, msg=f"{hook_ip} not in mlban-smtp")
+subprocess.check_call(["fail2ban-client", "set", "mlban-smtp", "unbanip", hook_ip])
+wait_until(lambda: mlban("status")["services"]["smtp"]["feedback_fp"] == 1, timeout=5.0, msg="mlban-hook[service=smtp] did not record FP")
+
+# 5. H1 natural fail2ban bantime=5s expiration across mlban-http & mlban-smtp must NOT create false positives!
+expire_ip = "203.0.113.88"
+mlban("ban", expire_ip, "--service", "http")
+wait_until(lambda: expire_ip in f2b_banned_ips("mlban-http"), timeout=5.0, msg=f"{expire_ip} not in mlban-http")
+print("Waiting for natural fail2ban bantime=5s expiration...")
+wait_until(lambda: expire_ip not in f2b_banned_ips("mlban-http") and http_atk not in f2b_banned_ips("mlban-http"), timeout=12.0, msg="mlban-http bans did not expire")
+wait_until(lambda: smtp_atk not in f2b_banned_ips("mlban-smtp"), timeout=12.0, msg="mlban-smtp ban did not expire")
+time.sleep(0.5)
+
+st_final = mlban("status")
+print("Final multi-service status after natural expirations:", json.dumps(st_final, indent=2))
+assert st_final["services"]["http"]["feedback_fp"] == 0, f"H1 HTTP expiry poisoned FP: {st_final}"
+assert st_final["services"]["ssh"]["feedback_fp"] == 1,  f"H1 SSH FP mismatch: {st_final}"
+assert st_final["services"]["smtp"]["feedback_fp"] == 1, f"H1 SMTP expiry poisoned FP: {st_final}"
+
+# 6. Adversarial evasion check: diluted HTTP 404 scan padded with 3x benign 200 GET / + real Chrome UA
+diluted_ip = "203.0.113.199"
+for i in range(30):
+    hit_http(diluted_ip, f"/missing_probe_{i}", ua="Mozilla/5.0 (Linux) Chrome/120")
+    for _ in range(3):
+        hit_http(diluted_ip, "/", ua="Mozilla/5.0 (Linux) Chrome/120")
+wait_until(lambda: diluted_ip in f2b_banned_ips("mlban-http"), timeout=10.0, msg="Diluted HTTP attacker not banned in mlban-http")
+st_ev = mlban("status")
+assert sum(st_ev["services"]["http"]["bans_by_member"].values()) >= 2
+print("Confirmed diluted HTTP adversarial attacker banned; bans_by_member:", st_ev["services"]["http"]["bans_by_member"])
+
+# 7. Prometheus.jl HTTP exporter (/healthz & /metrics), CLI `mlban metrics --raw`, and textfile .prom
+with urllib.request.urlopen("http://127.0.0.1:9108/healthz", timeout=3) as r:
+    assert r.status == 200 and json.loads(r.read().decode())["ok"] is True
+with urllib.request.urlopen("http://127.0.0.1:9108/metrics", timeout=3) as r:
+    assert r.status == 200
+    prom_txt = r.read().decode("utf-8")
+for required in (
+    "mlban_up 1",
+    'mlban_lines_processed_total{service="http"}',
+    'mlban_lines_processed_total{service="ssh"}',
+    'mlban_lines_processed_total{service="smtp"}',
+    "mlban_evaluation_duration_seconds_bucket",
+    "mlban_sys_free_memory_bytes",
+    "process_resident_memory_bytes",
+    "julia_gc_",
+):
+    assert required in prom_txt, f"Missing Prometheus metric '{required}' in /metrics"
+
+raw_cli = subprocess.check_output(["/app/bin/mlban", "metrics", "--raw"], text=True)
+assert "mlban_up 1" in raw_cli
+print("Confirmed Prometheus /metrics, /healthz, and `mlban metrics --raw` OK!")
+
+print("ALL MULTI-SERVICE (HTTP + SSH + SMTP) DOCKER E2E CHECKS PASSED!")
+PY

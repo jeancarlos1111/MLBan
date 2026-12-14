@@ -1,0 +1,30 @@
+[Unit]
+Description=MLBan - Hybrid ML Layer-7 DDoS Detector for fail2ban
+Documentation=file:///opt/mlban/README.md
+After=network.target fail2ban.service
+Wants=fail2ban.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/opt/mlban
+Environment="MLBAN_CONFIG=/etc/mlban/mlban.toml"
+Environment="MLBAN_SOCKET=/run/mlban/mlban.sock"
+Environment="JULIA_NUM_THREADS=auto"
+RuntimeDirectory=mlban
+RuntimeDirectoryMode=0750
+ExecStart=/opt/mlban/bin/mlband --config /etc/mlban/mlban.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/mlban /run/mlban /var/run/fail2ban
+ReadOnlyPaths=/var/log/nginx /var/log/apache2 /var/log/caddy /etc/mlban
+
+[Install]
+WantedBy=multi-user.target

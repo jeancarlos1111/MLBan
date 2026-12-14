@@ -1,0 +1,7 @@
+dist/
+build/
+.git/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sock

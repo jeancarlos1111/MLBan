@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinks so `/usr/local/bin/mlban -> /opt/mlban/bin/mlban` finds project root cleanly
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+    DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+    SOURCE="$(readlink "${SOURCE}")"
+    [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+APP_BIN="${MLBAN_APP_BIN:-${ROOT_DIR}/build/mlban_app/bin/mlban}"
+CLI_SYSIMAGE="${MLBAN_CLI_SYSIMAGE:-${ROOT_DIR}/build/mlban_cli_sysimage.so}"
+FULL_SYSIMAGE="${MLBAN_SYSIMAGE:-${ROOT_DIR}/build/mlban_sysimage.so}"
+
+# 1. Standalone PackageCompiler app binary (if built)
+if [[ -x "${APP_BIN}" ]]; then
+    exec "${APP_BIN}" "$@"
+fi
+
+# 2. Pure-Julia CLI loading ONLY Sockets + JSON3 (never loads EvoTrees/SQLite)
+JULIA_ARGS=(--project="${ROOT_DIR}" --startup-file=no)
+if [[ -f "${CLI_SYSIMAGE}" ]]; then
+    JULIA_ARGS+=(-J "${CLI_SYSIMAGE}")
+elif [[ -f "${FULL_SYSIMAGE}" ]]; then
+    JULIA_ARGS+=(-J "${FULL_SYSIMAGE}")
+fi
+
+exec julia "${JULIA_ARGS[@]}" -e 'include(joinpath(ARGS[1], "src", "CLI.jl")); exit(CLI.run_cli(ARGS[2:end]))' -- "${ROOT_DIR}" "$@"

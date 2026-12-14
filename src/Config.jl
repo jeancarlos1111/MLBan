@@ -1,0 +1,488 @@
+module Config
+
+using TOML
+using ..Types: CIDRRange, SUPPORTED_SERVICES
+
+export MLBanConfig, ServiceConfig, WindowsConfig, MLConfig, ActuatorConfig, EnsembleConfig,
+       DaemonConfig, MetricsConfig,
+       load_config, default_config, default_service_config, default_ensemble_config,
+       default_metrics_config, enabled_services
+
+struct WindowsConfig
+    short_window_sec::Float64
+    medium_window_sec::Float64
+    long_window_sec::Float64
+    ip_ttl_sec::Float64
+    eval_cooldown_sec::Float64
+    max_events_per_ip::Int
+end
+
+struct MLConfig
+    ban_threshold::Float32
+    min_requests_to_score::Int
+    min_feedback_for_supervised::Int
+    if_n_trees::Int
+    if_sample_size::Int
+    if_contamination::Float32
+    warmup_samples::Int
+    retrain_interval_minutes::Int
+    fp_sample_weight::Float32
+    flash_crowd_rate_multiplier::Float32
+    flash_crowd_threshold_boost::Float32
+    # Anti-poisoning defense parameters
+    poison_admit_score::Float32
+    poison_per_ip_cap::Int
+    poison_per_subnet_cap::Int
+    normal_buffer_size::Int
+    anchor_fraction::Float32
+    retrain_trim_fraction::Float32
+    max_retrain_drift::Float32
+    canary_min_recall::Float32
+    poison_feedback_per_ip_cap::Int
+end
+
+function MLConfig(
+    ban_threshold::Float32,
+    min_requests_to_score::Int,
+    min_feedback_for_supervised::Int,
+    if_n_trees::Int,
+    if_sample_size::Int,
+    if_contamination::Float32,
+    warmup_samples::Int,
+    retrain_interval_minutes::Int,
+    fp_sample_weight::Float32,
+    flash_crowd_rate_multiplier::Float32,
+    flash_crowd_threshold_boost::Float32,
+)
+    return MLConfig(
+        ban_threshold,
+        min_requests_to_score,
+        min_feedback_for_supervised,
+        if_n_trees,
+        if_sample_size,
+        if_contamination,
+        warmup_samples,
+        retrain_interval_minutes,
+        fp_sample_weight,
+        flash_crowd_rate_multiplier,
+        flash_crowd_threshold_boost,
+        0.55f0,
+        16,
+        64,
+        4096,
+        0.25f0,
+        0.02f0,
+        1.5f0,
+        0.90f0,
+        8,
+    )
+end
+
+struct ActuatorConfig
+    mode::Symbol
+    jail_name::String
+    max_bans_per_minute::Int
+    circuit_breaker_override_score::Float32
+    ban_cooldown_sec::Float64
+    unban_immunity_sec::Float64
+    whitelist::Vector{CIDRRange}
+    fail2ban_bantime_sec::Float64
+end
+
+struct EnsembleConfig
+    enabled::Bool
+    subspace_k::Int
+    max_sup_suppression::Float32
+    robust_threshold::Float32
+    subnet_threshold::Float32
+    vote_threshold::Float32
+    vote_k::Int
+    nat_guard_max_fails::Int
+    early_eval_bad_events::Int
+    threshold_jitter::Float32
+    ban_jitter_sec::Float32
+    max_subnets::Int
+    subnet_ban_cidr::Bool
+    subnet_ban_cidr_min_bad_ips::Int
+    robust_tau::NTuple{4,Float32}
+    subnet_tau_ips::Float32
+    subnet_tau_events::Float32
+end
+
+function default_ensemble_config(service::Symbol)::EnsembleConfig
+    if service === :ssh
+        return EnsembleConfig(
+            true, 10, 0.20f0, 0.95f0, 0.95f0, 0.75f0, 2, 5, 3,
+            0.015f0, 0.35f0, 65536, false, 12,
+            (10.0f0, 6.0f0, 6.0f0, 3.0f0), 8.0f0, 32.0f0,
+        )
+    elseif service === :smtp
+        return EnsembleConfig(
+            true, 10, 0.20f0, 0.95f0, 0.95f0, 0.75f0, 2, 5, 3,
+            0.015f0, 0.35f0, 65536, false, 12,
+            (10.0f0, 6.0f0, 8.0f0, 3.0f0), 8.0f0, 32.0f0,
+        )
+    else
+        return EnsembleConfig(
+            true, 10, 0.20f0, 0.95f0, 0.95f0, 0.75f0, 2, 5, 5,
+            0.015f0, 0.35f0, 65536, false, 12,
+            (25.0f0, 18.0f0, 15.0f0, 12.0f0), 8.0f0, 60.0f0,
+        )
+    end
+end
+
+struct ServiceConfig
+    name::Symbol
+    enabled::Bool
+    paths::Vector{String}
+    journal_units::Vector{String}
+    journal_cmd::Vector{String}
+    format::Symbol
+    poll_interval_ms::Int
+    start_at_end::Bool
+    windows::WindowsConfig
+    ml::MLConfig
+    actuator::ActuatorConfig
+    ensemble::EnsembleConfig
+end
+
+function ServiceConfig(
+    name::Symbol,
+    enabled::Bool,
+    paths::Vector{String},
+    journal_units::Vector{String},
+    journal_cmd::Vector{String},
+    format::Symbol,
+    poll_interval_ms::Int,
+    start_at_end::Bool,
+    windows::WindowsConfig,
+    ml::MLConfig,
+    actuator::ActuatorConfig,
+)
+    return ServiceConfig(
+        name, enabled, paths, journal_units, journal_cmd, format,
+        poll_interval_ms, start_at_end, windows, ml, actuator,
+        default_ensemble_config(name),
+    )
+end
+
+struct DaemonConfig
+    socket_path::String
+    db_path::String
+    model_dir::String
+    gc_interval_sec::Float64
+end
+
+struct MetricsConfig
+    enabled::Bool
+    host::String
+    port::Int
+    textfile_path::String
+    collect_process::Bool
+    collect_gc::Bool
+end
+
+function default_metrics_config(; enabled::Bool=false)::MetricsConfig
+    return MetricsConfig(enabled, "127.0.0.1", 9108, "", true, true)
+end
+
+struct MLBanConfig
+    services::Dict{Symbol,ServiceConfig}
+    daemon::DaemonConfig
+    metrics::MetricsConfig
+end
+
+MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig) =
+    MLBanConfig(services, daemon, default_metrics_config(; enabled=false))
+
+function enabled_services(cfg::MLBanConfig)::Vector{Symbol}
+    out = Symbol[]
+    for svc in SUPPORTED_SERVICES
+        if haskey(cfg.services, svc) && cfg.services[svc].enabled
+            push!(out, svc)
+        end
+    end
+    for (svc, sc) in cfg.services
+        if sc.enabled && !(svc in out)
+            push!(out, svc)
+        end
+    end
+    return out
+end
+
+function default_service_config(service::Symbol; enabled::Bool=true)::ServiceConfig
+    wl = [CIDRRange("127.0.0.1/8"), CIDRRange("::1/128")]
+    if service === :http
+        return ServiceConfig(
+            :http,
+            enabled,
+            ["/var/log/nginx/access.log"],
+            String[],
+            String[],
+            :auto,
+            100,
+            true,
+            WindowsConfig(10.0, 60.0, 300.0, 600.0, 1.0, 512),
+            MLConfig(0.92f0, 15, 50, 128, 256, 0.01f0, 200, 60, 2.5f0, 3.0f0, 0.05f0),
+            ActuatorConfig(:dry_run, "mlban-http", 30, 0.98f0, 300.0, 3600.0, wl, 3600.0),
+        )
+    elseif service === :ssh
+        return ServiceConfig(
+            :ssh,
+            enabled,
+            ["/var/log/auth.log"],
+            String[],
+            String[],
+            :syslog_ssh,
+            100,
+            true,
+            WindowsConfig(30.0, 300.0, 900.0, 1800.0, 1.0, 256),
+            MLConfig(0.90f0, 5, 40, 128, 256, 0.01f0, 100, 60, 2.5f0, 5.0f0, 0.04f0),
+            ActuatorConfig(:dry_run, "mlban-ssh", 20, 0.98f0, 300.0, 3600.0, wl, 3600.0),
+        )
+    elseif service === :smtp
+        return ServiceConfig(
+            :smtp,
+            enabled,
+            ["/var/log/mail.log"],
+            String[],
+            String[],
+            :syslog_smtp,
+            100,
+            true,
+            WindowsConfig(30.0, 300.0, 900.0, 1800.0, 1.0, 256),
+            MLConfig(0.90f0, 6, 40, 128, 256, 0.01f0, 100, 60, 2.5f0, 5.0f0, 0.04f0),
+            ActuatorConfig(:dry_run, "mlban-smtp", 20, 0.98f0, 300.0, 3600.0, wl, 3600.0),
+        )
+    else
+        throw(ArgumentError("Unsupported service: $service (expected one of $SUPPORTED_SERVICES)"))
+    end
+end
+
+function default_config()::MLBanConfig
+    services = Dict{Symbol,ServiceConfig}(
+        :http => default_service_config(:http; enabled=true),
+        :ssh  => default_service_config(:ssh; enabled=true),
+        :smtp => default_service_config(:smtp; enabled=true),
+    )
+    daemon = DaemonConfig("/tmp/mlban.sock", "data/mlban.sqlite", "data/models", 30.0)
+    return MLBanConfig(services, daemon)
+end
+
+function _parse_mode(s::AbstractString)::Symbol
+    low = lowercase(strip(s))
+    low in ("dry-run", "dry_run") && return :dry_run
+    low == "fail2ban" && return :fail2ban
+    throw(ArgumentError("Unsupported actuator mode: $s (expected 'dry-run' or 'fail2ban')"))
+end
+
+function _parse_format(s::AbstractString)::Symbol
+    low = lowercase(strip(s))
+    low == "auto" && return :auto
+    low == "combined" && return :combined
+    low == "caddy_json" && return :caddy_json
+    low == "syslog_ssh" && return :syslog_ssh
+    low == "syslog_smtp" && return :syslog_smtp
+    throw(ArgumentError("Unsupported log format: $s"))
+end
+
+function _merge_windows(base::WindowsConfig, d::AbstractDict)::WindowsConfig
+    w = WindowsConfig(
+        Float64(get(d, "short_window_sec", base.short_window_sec)),
+        Float64(get(d, "medium_window_sec", base.medium_window_sec)),
+        Float64(get(d, "long_window_sec", base.long_window_sec)),
+        Float64(get(d, "ip_ttl_sec", base.ip_ttl_sec)),
+        Float64(get(d, "eval_cooldown_sec", base.eval_cooldown_sec)),
+        Int(get(d, "max_events_per_ip", base.max_events_per_ip)),
+    )
+    w.short_window_sec > 0.0 || throw(ArgumentError("short_window_sec must be > 0"))
+    w.medium_window_sec >= w.short_window_sec || throw(ArgumentError("medium_window_sec must be >= short_window_sec"))
+    return w
+end
+
+function _merge_ml(base::MLConfig, d::AbstractDict)::MLConfig
+    m = MLConfig(
+        Float32(get(d, "ban_threshold", base.ban_threshold)),
+        Int(get(d, "min_requests_to_score", base.min_requests_to_score)),
+        Int(get(d, "min_feedback_for_supervised", base.min_feedback_for_supervised)),
+        Int(get(d, "if_n_trees", base.if_n_trees)),
+        Int(get(d, "if_sample_size", base.if_sample_size)),
+        Float32(get(d, "if_contamination", base.if_contamination)),
+        Int(get(d, "warmup_samples", base.warmup_samples)),
+        Int(get(d, "retrain_interval_minutes", base.retrain_interval_minutes)),
+        Float32(get(d, "fp_sample_weight", base.fp_sample_weight)),
+        Float32(get(d, "flash_crowd_rate_multiplier", base.flash_crowd_rate_multiplier)),
+        Float32(get(d, "flash_crowd_threshold_boost", base.flash_crowd_threshold_boost)),
+        Float32(get(d, "poison_admit_score", base.poison_admit_score)),
+        Int(get(d, "poison_per_ip_cap", base.poison_per_ip_cap)),
+        Int(get(d, "poison_per_subnet_cap", base.poison_per_subnet_cap)),
+        Int(get(d, "normal_buffer_size", base.normal_buffer_size)),
+        Float32(get(d, "anchor_fraction", base.anchor_fraction)),
+        Float32(get(d, "retrain_trim_fraction", base.retrain_trim_fraction)),
+        Float32(get(d, "max_retrain_drift", base.max_retrain_drift)),
+        Float32(get(d, "canary_min_recall", base.canary_min_recall)),
+        Int(get(d, "poison_feedback_per_ip_cap", base.poison_feedback_per_ip_cap)),
+    )
+    (0.0f0 < m.ban_threshold <= 1.0f0) || throw(ArgumentError("ban_threshold must be in (0, 1], got $(m.ban_threshold)"))
+    m.min_requests_to_score >= 2 || throw(ArgumentError("min_requests_to_score must be >= 2"))
+    (0.0f0 < m.poison_admit_score < m.ban_threshold) || throw(ArgumentError("poison_admit_score must be in (0, ban_threshold), got $(m.poison_admit_score)"))
+    m.poison_per_ip_cap >= 1 || throw(ArgumentError("poison_per_ip_cap must be >= 1"))
+    m.poison_per_subnet_cap >= m.poison_per_ip_cap || throw(ArgumentError("poison_per_subnet_cap must be >= poison_per_ip_cap"))
+    m.normal_buffer_size >= 16 || throw(ArgumentError("normal_buffer_size must be >= 16"))
+    (0.0f0 <= m.anchor_fraction <= 0.5f0) || throw(ArgumentError("anchor_fraction must be in [0, 0.5]"))
+    (0.0f0 <= m.retrain_trim_fraction < 0.25f0) || throw(ArgumentError("retrain_trim_fraction must be in [0, 0.25)"))
+    m.max_retrain_drift > 0.0f0 || throw(ArgumentError("max_retrain_drift must be > 0"))
+    (0.0f0 <= m.canary_min_recall <= 1.0f0) || throw(ArgumentError("canary_min_recall must be in [0, 1]"))
+    m.poison_feedback_per_ip_cap >= 1 || throw(ArgumentError("poison_feedback_per_ip_cap must be >= 1"))
+    return m
+end
+
+function _merge_actuator(base::ActuatorConfig, d::AbstractDict)::ActuatorConfig
+    wl = if haskey(d, "whitelist")
+        CIDRRange[CIDRRange(string(c)) for c in d["whitelist"]]
+    else
+        base.whitelist
+    end
+    mode = haskey(d, "mode") ? _parse_mode(string(d["mode"])) : base.mode
+    max_bpm = Int(get(d, "max_bans_per_minute", base.max_bans_per_minute))
+    max_bpm >= 1 || throw(ArgumentError("max_bans_per_minute must be >= 1, got $max_bpm"))
+    bantime_sec = Float64(get(d, "fail2ban_bantime_sec", base.fail2ban_bantime_sec))
+    bantime_sec > 0.0 || throw(ArgumentError("fail2ban_bantime_sec must be > 0, got $bantime_sec"))
+
+    return ActuatorConfig(
+        mode,
+        string(get(d, "jail_name", base.jail_name)),
+        max_bpm,
+        Float32(get(d, "circuit_breaker_override_score", base.circuit_breaker_override_score)),
+        Float64(get(d, "ban_cooldown_sec", base.ban_cooldown_sec)),
+        Float64(get(d, "unban_immunity_sec", base.unban_immunity_sec)),
+        wl,
+        bantime_sec,
+    )
+end
+
+function _merge_ensemble(base::EnsembleConfig, d::AbstractDict)::EnsembleConfig
+    rt_raw = get(d, "robust_tau", nothing)
+    rt = if rt_raw isa AbstractDict
+        (
+            Float32(get(rt_raw, "slot1", get(rt_raw, "fails_long", get(rt_raw, "err_4xx_long", base.robust_tau[1])))),
+            Float32(get(rt_raw, "slot2", get(rt_raw, "distinct_failed_long", get(rt_raw, "distinct_404_long", base.robust_tau[2])))),
+            Float32(get(rt_raw, "slot3", get(rt_raw, "invalid_long", get(rt_raw, "rcpt_5xx_long", get(rt_raw, "err_5xx_slow_long", base.robust_tau[3]))))),
+            Float32(get(rt_raw, "slot4", get(rt_raw, "fails_per_min", get(rt_raw, "bad_per_min", base.robust_tau[4])))),
+        )
+    elseif rt_raw isa AbstractVector && length(rt_raw) == 4
+        (Float32(rt_raw[1]), Float32(rt_raw[2]), Float32(rt_raw[3]), Float32(rt_raw[4]))
+    else
+        base.robust_tau
+    end
+    st_raw = get(d, "subnet_tau", nothing)
+    st_ips = st_raw isa AbstractDict ? Float32(get(st_raw, "bad_ips", base.subnet_tau_ips)) : Float32(get(d, "subnet_tau_ips", base.subnet_tau_ips))
+    st_ev  = st_raw isa AbstractDict ? Float32(get(st_raw, "bad_events", base.subnet_tau_events)) : Float32(get(d, "subnet_tau_events", base.subnet_tau_events))
+
+    e = EnsembleConfig(
+        Bool(get(d, "enabled", base.enabled)),
+        Int(get(d, "subspace_k", base.subspace_k)),
+        Float32(get(d, "max_sup_suppression", base.max_sup_suppression)),
+        Float32(get(d, "robust_threshold", base.robust_threshold)),
+        Float32(get(d, "subnet_threshold", base.subnet_threshold)),
+        Float32(get(d, "vote_threshold", base.vote_threshold)),
+        Int(get(d, "vote_k", base.vote_k)),
+        Int(get(d, "nat_guard_max_fails", base.nat_guard_max_fails)),
+        Int(get(d, "early_eval_bad_events", base.early_eval_bad_events)),
+        Float32(get(d, "threshold_jitter", base.threshold_jitter)),
+        Float32(get(d, "ban_jitter_sec", base.ban_jitter_sec)),
+        Int(get(d, "max_subnets", base.max_subnets)),
+        Bool(get(d, "subnet_ban_cidr", base.subnet_ban_cidr)),
+        Int(get(d, "subnet_ban_cidr_min_bad_ips", base.subnet_ban_cidr_min_bad_ips)),
+        rt,
+        st_ips,
+        st_ev,
+    )
+    (1 <= e.subspace_k <= 16) || throw(ArgumentError("subspace_k must be in 1..16"))
+    (0.0f0 <= e.max_sup_suppression <= 1.0f0) || throw(ArgumentError("max_sup_suppression must be in [0, 1]"))
+    (0.0f0 <= e.threshold_jitter <= 0.15f0) || throw(ArgumentError("threshold_jitter must be in [0, 0.15]"))
+    e.ban_jitter_sec >= 0.0f0 || throw(ArgumentError("ban_jitter_sec must be >= 0"))
+    e.max_subnets >= 64 || throw(ArgumentError("max_subnets must be >= 64"))
+    return e
+end
+
+function load_config(path::AbstractString)::MLBanConfig
+    raw = TOML.parsefile(path)
+    def = default_config()
+
+    defaults_raw = get(raw, "defaults", Dict{String,Any}())
+    def_win_dict = get(defaults_raw, "windows", Dict{String,Any}())
+    def_ml_dict  = get(defaults_raw, "ml", Dict{String,Any}())
+    def_act_dict = get(defaults_raw, "actuator", Dict{String,Any}())
+    def_ens_dict = get(defaults_raw, "ensemble", Dict{String,Any}())
+
+    services_raw = get(raw, "services", nothing)
+    (services_raw isa AbstractDict && !isempty(services_raw)) ||
+        throw(ArgumentError("Configuration must define at least one [services.<http|ssh|smtp>] section"))
+
+    services = Dict{Symbol,ServiceConfig}()
+    for (svc_key, svc_dict) in services_raw
+        svc_sym = Symbol(lowercase(strip(string(svc_key))))
+        svc_sym in SUPPORTED_SERVICES || throw(ArgumentError("Unsupported service '$svc_key' (supported: http, ssh, smtp)"))
+        svc_dict isa AbstractDict || throw(ArgumentError("[services.$svc_key] must be a table"))
+
+        base_sc = default_service_config(svc_sym; enabled=true)
+        # Layer 1: [defaults.*] overrides service builtin defaults
+        win1 = _merge_windows(base_sc.windows, def_win_dict)
+        ml1  = _merge_ml(base_sc.ml, def_ml_dict)
+        act1 = _merge_actuator(base_sc.actuator, def_act_dict)
+        ens1 = _merge_ensemble(base_sc.ensemble, def_ens_dict)
+
+        # Layer 2: [services.<svc>.*] overrides [defaults.*]
+        win2 = _merge_windows(win1, get(svc_dict, "windows", Dict{String,Any}()))
+        ml2  = _merge_ml(ml1, get(svc_dict, "ml", Dict{String,Any}()))
+        act2 = _merge_actuator(act1, get(svc_dict, "actuator", Dict{String,Any}()))
+        ens2 = _merge_ensemble(ens1, get(svc_dict, "ensemble", Dict{String,Any}()))
+
+        enabled = Bool(get(svc_dict, "enabled", true))
+        paths = String[string(p) for p in get(svc_dict, "paths", base_sc.paths)]
+        j_units = String[string(u) for u in get(svc_dict, "journal_units", base_sc.journal_units)]
+        j_cmd = String[string(c) for c in get(svc_dict, "journal_cmd", base_sc.journal_cmd)]
+        fmt = haskey(svc_dict, "format") ? _parse_format(string(svc_dict["format"])) : base_sc.format
+        poll_ms = Int(get(svc_dict, "poll_interval_ms", base_sc.poll_interval_ms))
+        start_end = Bool(get(svc_dict, "start_at_end", base_sc.start_at_end))
+
+        if enabled && isempty(paths) && isempty(j_units) && isempty(j_cmd)
+            throw(ArgumentError("Enabled service '$svc_sym' must specify at least one of 'paths', 'journal_units', or 'journal_cmd'"))
+        end
+
+        services[svc_sym] = ServiceConfig(svc_sym, enabled, paths, j_units, j_cmd, fmt, poll_ms, start_end, win2, ml2, act2, ens2)
+    end
+
+    any(sc -> sc.enabled, values(services)) ||
+        throw(ArgumentError("At least one service in [services.*] must have enabled = true"))
+
+    d_raw = get(raw, "daemon", Dict{String,Any}())
+    daemon = DaemonConfig(
+        string(get(d_raw, "socket_path", def.daemon.socket_path)),
+        string(get(d_raw, "db_path", def.daemon.db_path)),
+        string(get(d_raw, "model_dir", def.daemon.model_dir)),
+        Float64(get(d_raw, "gc_interval_sec", def.daemon.gc_interval_sec)),
+    )
+
+    m_raw = get(raw, "metrics", nothing)
+    metrics = if m_raw isa AbstractDict
+        base_m = default_metrics_config(; enabled=true)
+        port = Int(get(m_raw, "port", base_m.port))
+        (0 <= port <= 65535) || throw(ArgumentError("metrics.port must be in 0..65535, got $port"))
+        MetricsConfig(
+            Bool(get(m_raw, "enabled", base_m.enabled)),
+            strip(string(get(m_raw, "host", base_m.host))),
+            port,
+            strip(string(get(m_raw, "textfile_path", base_m.textfile_path))),
+            Bool(get(m_raw, "collect_process", base_m.collect_process)),
+            Bool(get(m_raw, "collect_gc", base_m.collect_gc)),
+        )
+    else
+        default_metrics_config(; enabled=false)
+    end
+
+    return MLBanConfig(services, daemon, metrics)
+end
+
+end # module Config

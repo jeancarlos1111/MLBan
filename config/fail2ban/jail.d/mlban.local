@@ -1,0 +1,35 @@
+# Install in /etc/fail2ban/jail.d/mlban.local
+# Dedicated fail2ban jails per service controlled by MLBan daemon
+
+[mlban-http]
+enabled = true
+port = http,https
+filter =
+backend = auto
+maxretry = 1
+bantime = 3600
+findtime = 600
+action = %(action_)s
+         mlban-hook[service=http]
+
+[mlban-ssh]
+enabled = true
+port = ssh
+filter =
+backend = auto
+maxretry = 1
+bantime = 3600
+findtime = 600
+action = %(action_)s
+         mlban-hook[service=ssh]
+
+[mlban-smtp]
+enabled = true
+port = smtp,465,submission,imap,imaps,pop3,pop3s
+filter =
+backend = auto
+maxretry = 1
+bantime = 3600
+findtime = 600
+action = %(action_)s
+         mlban-hook[service=smtp]

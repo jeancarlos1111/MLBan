@@ -1,0 +1,104 @@
+[daemon]
+socket_path = "/tmp/mlban.sock"
+db_path = "/tmp/mlban_e2e.sqlite"
+model_dir = "/tmp/mlban_models"
+gc_interval_sec = 10.0
+
+[metrics]
+enabled = true
+host = "127.0.0.1"
+port = 9108
+textfile_path = "/tmp/mlban_metrics.prom"
+collect_process = true
+collect_gc = true
+
+[defaults.actuator]
+mode = "fail2ban"
+max_bans_per_minute = 30
+circuit_breaker_override_score = 0.98
+ban_cooldown_sec = 300.0
+fail2ban_bantime_sec = 5.0
+unban_immunity_sec = 3600.0
+whitelist = [
+    "127.0.0.1/8",
+    "::1/128",
+]
+
+[defaults.ml]
+if_n_trees = 64
+if_sample_size = 128
+if_contamination = 0.01
+retrain_interval_minutes = 60
+fp_sample_weight = 2.5
+
+[services.http]
+enabled = true
+paths = ["/var/log/nginx/access.log"]
+format = "combined"
+poll_interval_ms = 40
+start_at_end = false
+
+[services.http.windows]
+short_window_sec = 10.0
+medium_window_sec = 60.0
+long_window_sec = 300.0
+ip_ttl_sec = 600.0
+eval_cooldown_sec = 0.2
+max_events_per_ip = 512
+
+[services.http.ml]
+ban_threshold = 0.88
+min_requests_to_score = 10
+min_feedback_for_supervised = 20
+warmup_samples = 20
+
+[services.http.actuator]
+jail_name = "mlban-http"
+
+[services.ssh]
+enabled = true
+paths = ["/var/log/auth.log"]
+format = "syslog_ssh"
+poll_interval_ms = 40
+start_at_end = false
+
+[services.ssh.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 0.1
+max_events_per_ip = 256
+
+[services.ssh.ml]
+ban_threshold = 0.88
+min_requests_to_score = 5
+min_feedback_for_supervised = 20
+warmup_samples = 10
+
+[services.ssh.actuator]
+jail_name = "mlban-ssh"
+
+[services.smtp]
+enabled = true
+paths = ["/var/log/mail.log"]
+format = "syslog_smtp"
+poll_interval_ms = 40
+start_at_end = false
+
+[services.smtp.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 0.1
+max_events_per_ip = 256
+
+[services.smtp.ml]
+ban_threshold = 0.88
+min_requests_to_score = 5
+min_feedback_for_supervised = 20
+warmup_samples = 10
+
+[services.smtp.actuator]
+jail_name = "mlban-smtp"

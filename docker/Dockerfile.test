@@ -1,0 +1,46 @@
+FROM julia:1.11-bookworm
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV JULIA_DEPOT_PATH=/usr/local/share/julia
+ENV MLBAN_SOCKET=/tmp/mlban.sock
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    nginx \
+    fail2ban \
+    python3 \
+    curl \
+    procps \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Pre-install and precompile Julia dependencies first for Docker layer caching
+COPY Project.toml /app/Project.toml
+RUN julia --project=/app -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(collect(keys(Pkg.project().dependencies)))'
+RUN julia --project=/tmp/mlban-test-env -e 'using Pkg; Pkg.add(["Test", "StableRNGs", "JSON3", "Dates", "Sockets", "Statistics"]); Pkg.precompile()'
+
+# Copy source, configs, CLI, tests, and docker E2E scripts
+COPY src /app/src
+COPY config /app/config
+COPY bin /app/bin
+COPY scripts /app/scripts
+COPY test /app/test
+COPY docker /app/docker
+
+RUN chmod +x /app/bin/mlban /app/bin/mlband /app/docker/run_e2e.sh \
+    && ln -sf /app/bin/mlban /usr/local/bin/mlban \
+    && ln -sf /app/bin/mlband /usr/local/bin/mlband
+
+# Configure Nginx with X-Forwarded-For real_ip + request_time logging
+COPY docker/nginx.conf /etc/nginx/nginx.conf
+
+# Configure fail2ban with MLBan multi-service jails (dummy firewall action + real mlban-hook[service=...])
+COPY config/fail2ban/action.d/mlban-hook.conf /etc/fail2ban/action.d/mlban-hook.conf
+COPY docker/fail2ban-mlban.local /etc/fail2ban/jail.d/mlban.local
+
+# Precompile MLBan itself and wire test environment to /app
+RUN julia --project=/app -e 'using Pkg; Pkg.precompile()' \
+    && julia --project=/tmp/mlban-test-env -e 'using Pkg; Pkg.develop(path="/app"); Pkg.precompile()'
+
+CMD ["/app/docker/run_e2e.sh"]

@@ -1,0 +1,128 @@
+# syntax=docker/dockerfile:1.7
+# Reproducible standalone binary builder for MLBan (PackageCompiler.create_app).
+# Produces a self-contained tarball (mlban-<version>-linux-<arch>.tar.gz) that runs
+# on Linux WITHOUT Julia installed.
+#
+# Build & verify smoke-test (no Julia in runtime image):
+#   docker build -f docker/Dockerfile.build --target smoke-test .
+#
+# Export release tarball + SHA256SUMS to ./dist:
+#   docker build -f docker/Dockerfile.build --target export --output type=local,dest=./dist .
+
+ARG MLBAN_VERSION=0.1.0
+ARG CPU_TARGET=generic
+
+FROM julia:1.11-bookworm AS builder
+ARG MLBAN_VERSION
+ARG CPU_TARGET
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV JULIA_DEPOT_PATH=/usr/local/share/julia
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    g++ \
+    libc6-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 1. Install PackageCompiler (global env) + project dependencies (layer-cached)
+COPY Project.toml /app/Project.toml
+RUN julia -e 'using Pkg; Pkg.add("PackageCompiler"); Pkg.precompile()' \
+    && julia --project=/app -e 'using Pkg; Pkg.instantiate(); Pkg.precompile(collect(keys(Pkg.project().dependencies)))'
+
+# 2. Copy source, configs, and compile scripts
+COPY src /app/src
+COPY config /app/config
+COPY scripts /app/scripts
+
+# 3. Compile standalone app (bin/mlban + bin/mlband sharing lib/)
+RUN julia --project=/app /app/scripts/compile_sysimage.jl \
+        --target=all \
+        --mode=app \
+        --incremental \
+        --cpu-target="${CPU_TARGET}" \
+        /out/mlban_app
+
+# 4. Assemble release bundle + tarball + SHA256SUMS
+RUN ARCH="$(uname -m)" \
+    && BUNDLE_NAME="mlban-${MLBAN_VERSION}-linux-${ARCH}" \
+    && mkdir -p /stage /dist \
+    && mv /out/mlban_app "/stage/${BUNDLE_NAME}" \
+    && cp -a /app/config "/stage/${BUNDLE_NAME}/config" \
+    && cp /app/scripts/install.sh "/stage/${BUNDLE_NAME}/install.sh" \
+    && chmod 755 "/stage/${BUNDLE_NAME}/install.sh" "/stage/${BUNDLE_NAME}/bin/mlban" "/stage/${BUNDLE_NAME}/bin/mlband" \
+    && tar -C /stage -czf "/dist/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}" \
+    && (cd /dist && sha256sum "${BUNDLE_NAME}.tar.gz" > "SHA256SUMS-${ARCH}.txt") \
+    && ls -lh /dist
+
+# 5. Smoke-test compiled binary in a bare Debian image with ZERO Julia installed
+FROM debian:bookworm-slim AS smoke-test
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /dist/*.tar.gz /tmp/
+
+RUN <<'SCRIPT'
+if command -v julia >/dev/null 2>&1; then
+    echo "ERROR: julia must not be installed in smoke-test"
+    exit 1
+fi
+mkdir -p /tmp/extract
+tar -C /tmp/extract -xzf /tmp/mlban-*.tar.gz
+cd /tmp/extract/mlban-*
+./install.sh --prefix /opt/mlban --bin-dir /usr/local/bin --config-dir /etc/mlban --data-dir /var/lib/mlban
+touch /tmp/access.log /tmp/auth.log /tmp/mail.log
+cat > /tmp/smoke.toml <<'EOF'
+[daemon]
+socket_path = "/tmp/mlban.sock"
+db_path = "/tmp/mlban.sqlite"
+model_dir = "/tmp/models"
+gc_interval_sec = 30.0
+
+[metrics]
+enabled = true
+host = "127.0.0.1"
+port = 9108
+collect_process = true
+collect_gc = true
+
+[defaults.actuator]
+mode = "dry-run"
+
+[services.http]
+enabled = true
+paths = ["/tmp/access.log"]
+format = "auto"
+
+[services.ssh]
+enabled = true
+paths = ["/tmp/auth.log"]
+format = "syslog_ssh"
+
+[services.smtp]
+enabled = true
+paths = ["/tmp/mail.log"]
+format = "syslog_smtp"
+EOF
+JULIA_NUM_THREADS=auto /usr/local/bin/mlband --config /tmp/smoke.toml >/tmp/mlband.log 2>&1 &
+DPID=$!
+for _ in $(seq 1 80); do [ -S /tmp/mlban.sock ] && break; sleep 0.25; done
+test -S /tmp/mlban.sock || { cat /tmp/mlband.log; exit 1; }
+/usr/local/bin/mlban --socket /tmp/mlban.sock ping | tee /dev/stderr | grep -qE '"pong":[[:space:]]*true'
+/usr/local/bin/mlban --socket /tmp/mlban.sock status | tee /dev/stderr | grep -qE '"ok":[[:space:]]*true'
+/usr/local/bin/mlban --socket /tmp/mlban.sock metrics --raw | grep -q 'mlban_up 1'
+curl -fsS http://127.0.0.1:9108/healthz | tee /dev/stderr | grep -qE '"ok":[[:space:]]*true'
+curl -fsS http://127.0.0.1:9108/metrics | grep -q 'mlban_up 1'
+kill "${DPID}" && wait "${DPID}" || true
+echo "STANDALONE BINARY SMOKE TEST PASSED (ZERO JULIA)"
+SCRIPT
+
+# 6. Export stage for `docker build --target export --output type=local,dest=./dist`
+FROM scratch AS export
+COPY --from=builder /dist/ /

@@ -1,0 +1,678 @@
+module Parser
+
+using Dates
+using JSON3
+using Sockets
+using ..Types: LogEntry, SSHEvent, SMTPEvent, ServiceEvent
+
+export parse_log_line, parse_combined_line, parse_caddy_json_line,
+       parse_syslog_header, parse_ssh_line, parse_smtp_line, parse_service_line
+
+const MONTH_MAP = Dict{String,Int}(
+    "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
+    "May" => 5, "Jun" => 6, "Jul" => 7, "Aug" => 8,
+    "Sep" => 9, "Oct" => 10, "Nov" => 11, "Dec" => 12,
+)
+
+@inline function _validate_ip(raw::AbstractString)::Union{String,Nothing}
+    s = strip(raw)
+    isempty(s) && return nothing
+    # Postfix prefixes IPv6 addresses with `IPv6:` (e.g. `[IPv6:2001:db8::1]`)
+    if startswith(s, '[') && endswith(s, ']') && ncodeunits(s) > 2
+        s = SubString(s, 2, prevind(s, lastindex(s)))
+    elseif startswith(s, '[')
+        close_br = findfirst(']', s)
+        close_br === nothing && return nothing
+        s = SubString(s, 2, close_br - 1)
+    end
+    if ncodeunits(s) > 5 && lowercase(String(SubString(s, 1, 5))) == "ipv6:"
+        s = SubString(s, 6, lastindex(s))
+    elseif count(':', s) == 1
+        # IPv4 with port `1.2.3.4:54321`
+        colon = findfirst(':', s)
+        s = SubString(s, 1, colon - 1)
+    end
+    parsed = try
+        parse(IPAddr, s)
+    catch
+        nothing
+    end
+    parsed === nothing && return nothing
+    return string(parsed)
+end
+
+function _parse_clf_timestamp(ts_str::AbstractString)::Float64
+    length(ts_str) < 20 && return time()
+    try
+        day = parse(Int, SubString(ts_str, 1, 2))
+        mon_str = String(SubString(ts_str, 4, 6))
+        month = get(MONTH_MAP, mon_str, 0)
+        month == 0 && return time()
+        year = parse(Int, SubString(ts_str, 8, 11))
+        hour = parse(Int, SubString(ts_str, 13, 14))
+        minute = parse(Int, SubString(ts_str, 16, 17))
+        sec = parse(Int, SubString(ts_str, 19, 20))
+        dt = DateTime(year, month, day, hour, minute, sec)
+        epoch = datetime2unix(dt)
+        if length(ts_str) >= 26
+            tz = strip(SubString(ts_str, 21, lastindex(ts_str)))
+            if length(tz) == 5 && (tz[1] == '+' || tz[1] == '-')
+                sign_mult = tz[1] == '+' ? -1.0 : 1.0
+                tz_h = parse(Int, SubString(tz, 2, 3))
+                tz_m = parse(Int, SubString(tz, 4, 5))
+                epoch += sign_mult * (tz_h * 3600.0 + tz_m * 60.0)
+            end
+        end
+        return epoch
+    catch
+        return time()
+    end
+end
+
+@inline function _split_target(target::AbstractString)
+    q = findfirst('?', target)
+    if q === nothing
+        return String(target), Int32(0)
+    end
+    path = String(SubString(target, 1, prevind(target, q)))
+    qlen = Int32(ncodeunits(target) - q)
+    return path, max(Int32(0), qlen)
+end
+
+@inline function _parse_method(m::AbstractString)::Symbol
+    m == "GET" && return :GET
+    m == "POST" && return :POST
+    m == "HEAD" && return :HEAD
+    m == "PUT" && return :PUT
+    m == "DELETE" && return :DELETE
+    m == "OPTIONS" && return :OPTIONS
+    m == "PATCH" && return :PATCH
+    return :OTHER
+end
+
+"""
+Fast index-scanning parser for Nginx / Apache Combined Log Format.
+"""
+function parse_combined_line(line::AbstractString)::Union{LogEntry,Nothing}
+    isempty(line) && return nothing
+
+    sp1 = findfirst(' ', line)
+    sp1 === nothing && return nothing
+    ip = _validate_ip(SubString(line, 1, prevind(line, sp1)))
+    ip === nothing && return nothing
+
+    lb = findnext('[', line, sp1)
+    lb === nothing && return nothing
+    rb = findnext(']', line, nextind(line, lb))
+    rb === nothing && return nothing
+    ts = _parse_clf_timestamp(SubString(line, nextind(line, lb), prevind(line, rb)))
+
+    q1 = findnext('"', line, nextind(line, rb))
+    q1 === nothing && return nothing
+    q2 = findnext('"', line, nextind(line, q1))
+    q2 === nothing && return nothing
+    req_str = SubString(line, nextind(line, q1), prevind(line, q2))
+
+    method = :OTHER
+    path = "/"
+    qlen = Int32(0)
+    if !isempty(req_str)
+        rsp1 = findfirst(' ', req_str)
+        if rsp1 !== nothing
+            method = _parse_method(SubString(req_str, 1, prevind(req_str, rsp1)))
+            rest = SubString(req_str, nextind(req_str, rsp1), lastindex(req_str))
+            rsp2 = findfirst(' ', rest)
+            target = rsp2 === nothing ? rest : SubString(rest, 1, prevind(rest, rsp2))
+            path, qlen = _split_target(target)
+        end
+    end
+
+    after_req = strip(SubString(line, nextind(line, q2), lastindex(line)))
+    isempty(after_req) && return nothing
+
+    ssp1 = findfirst(' ', after_req)
+    ssp1 === nothing && return nothing
+    status_val = tryparse(Int16, SubString(after_req, 1, prevind(after_req, ssp1)))
+    status_val === nothing && return nothing
+
+    rest_after_status = lstrip(SubString(after_req, nextind(after_req, ssp1), lastindex(after_req)))
+    ssp2 = findfirst(' ', rest_after_status)
+    bytes_str = ssp2 === nothing ? rest_after_status : SubString(rest_after_status, 1, prevind(rest_after_status, ssp2))
+    bytes_sent = bytes_str == "-" ? Int64(0) : something(tryparse(Int64, bytes_str), Int64(0))
+
+    ua_hash = UInt64(0)
+    has_ua = false
+    req_time_ms = -1.0f0
+
+    if ssp2 !== nothing
+        tail_str = SubString(rest_after_status, nextind(rest_after_status, ssp2), lastindex(rest_after_status))
+        rq1 = findfirst('"', tail_str)
+        if rq1 !== nothing
+            rq2 = findnext('"', tail_str, nextind(tail_str, rq1))
+            if rq2 !== nothing
+                uq1 = findnext('"', tail_str, nextind(tail_str, rq2))
+                if uq1 !== nothing
+                    uq2 = findnext('"', tail_str, nextind(tail_str, uq1))
+                    if uq2 !== nothing
+                        ua = SubString(tail_str, nextind(tail_str, uq1), prevind(tail_str, uq2))
+                        if !isempty(ua) && ua != "-"
+                            has_ua = true
+                            ua_hash = hash(ua)
+                        end
+                        if uq2 < lastindex(tail_str)
+                            extra = strip(SubString(tail_str, nextind(tail_str, uq2), lastindex(tail_str)))
+                            if !isempty(extra)
+                                tok = first(split(extra))
+                                tok = startswith(tok, "rt=") ? SubString(tok, 4) : tok
+                                rt = tryparse(Float32, tok)
+                                if rt !== nothing && rt >= 0.0f0
+                                    req_time_ms = rt * 1000.0f0
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return LogEntry(ip, ts, method, path, qlen, status_val, bytes_sent, req_time_ms, ua_hash, has_ua)
+end
+
+"""
+Parser for Caddy JSON access logs and Nginx JSON access logs.
+"""
+function parse_caddy_json_line(line::AbstractString)::Union{LogEntry,Nothing}
+    s = strip(line)
+    (isempty(s) || first(s) != '{') && return nothing
+    obj = try
+        JSON3.read(s)
+    catch
+        return nothing
+    end
+
+    raw_ip = nothing
+    if haskey(obj, :request) && obj[:request] isa AbstractDict
+        req = obj[:request]
+        raw_ip = get(req, :client_ip, get(req, :remote_ip, get(req, :remote_addr, nothing)))
+    else
+        raw_ip = get(obj, :remote_addr, get(obj, :client_ip, get(obj, :ip, nothing)))
+    end
+    raw_ip === nothing && return nothing
+    ip = _validate_ip(string(raw_ip))
+    ip === nothing && return nothing
+
+    ts = Float64(get(obj, :ts, get(obj, :timestamp, time())))
+    status = Int16(get(obj, :status, 200))
+    bytes_sent = Int64(get(obj, :size, get(obj, :body_bytes_sent, 0)))
+
+    dur_raw = get(obj, :duration, get(obj, :request_time, nothing))
+    req_time_ms = dur_raw === nothing ? -1.0f0 : Float32(Float64(dur_raw) * 1000.0)
+
+    method = :GET
+    path = "/"
+    qlen = Int32(0)
+    ua_hash = UInt64(0)
+    has_ua = false
+
+    if haskey(obj, :request) && obj[:request] isa AbstractDict
+        req = obj[:request]
+        method = _parse_method(string(get(req, :method, "GET")))
+        uri = string(get(req, :uri, "/"))
+        path, qlen = _split_target(uri)
+        if haskey(req, :headers) && req[:headers] isa AbstractDict
+            headers = req[:headers]
+            ua_val = get(headers, Symbol("User-Agent"), get(headers, Symbol("user-agent"), nothing))
+            if ua_val !== nothing
+                ua_str = ua_val isa AbstractVector ? (isempty(ua_val) ? "" : string(first(ua_val))) : string(ua_val)
+                if !isempty(ua_str) && ua_str != "-"
+                    has_ua = true
+                    ua_hash = hash(ua_str)
+                end
+            end
+        end
+    else
+        method = _parse_method(string(get(obj, :request_method, get(obj, :method, "GET"))))
+        uri = string(get(obj, :request_uri, get(obj, :uri, "/")))
+        path, qlen = _split_target(uri)
+        ua_val = get(obj, :http_user_agent, get(obj, :user_agent, nothing))
+        if ua_val !== nothing
+            ua_str = string(ua_val)
+            if !isempty(ua_str) && ua_str != "-"
+                has_ua = true
+                ua_hash = hash(ua_str)
+            end
+        end
+    end
+
+    return LogEntry(ip, ts, method, path, qlen, status, bytes_sent, req_time_ms, ua_hash, has_ua)
+end
+
+function parse_log_line(line::AbstractString; format::Symbol=:auto)::Union{LogEntry,Nothing}
+    isempty(line) && return nothing
+    if format === :caddy_json
+        return parse_caddy_json_line(line)
+    elseif format === :combined
+        return parse_combined_line(line)
+    else
+        s = lstrip(line)
+        isempty(s) && return nothing
+        return first(s) == '{' ? parse_caddy_json_line(s) : parse_combined_line(s)
+    end
+end
+
+# ---------------------------------------------------------------------------
+# Syslog Header Parser (RFC3164 & RFC5424 / journalctl short-iso)
+# ---------------------------------------------------------------------------
+
+function _parse_iso_syslog_ts(tok::AbstractString)::Union{Float64,Nothing}
+    ncodeunits(tok) < 19 && return nothing
+    try
+        yr = parse(Int, SubString(tok, 1, 4))
+        mo = parse(Int, SubString(tok, 6, 7))
+        dy = parse(Int, SubString(tok, 9, 10))
+        hr = parse(Int, SubString(tok, 12, 13))
+        mi = parse(Int, SubString(tok, 15, 16))
+        sc = parse(Int, SubString(tok, 18, 19))
+        epoch = datetime2unix(DateTime(yr, mo, dy, hr, mi, sc))
+
+        rest = SubString(tok, 20, lastindex(tok))
+        if !isempty(rest) && (rest[1] == '.' || rest[1] == ',')
+            # Fractional seconds up to Z / + / -
+            tz_pos = findfirst(c -> c == 'Z' || c == 'z' || c == '+' || c == '-', rest)
+            frac_str = tz_pos === nothing ? SubString(rest, 2) : SubString(rest, 2, tz_pos - 1)
+            if !isempty(frac_str)
+                frac = tryparse(Float64, "0." * frac_str)
+                frac !== nothing && (epoch += frac)
+            end
+            rest = tz_pos === nothing ? SubString(rest, 1, 0) : SubString(rest, tz_pos)
+        end
+
+        if !isempty(rest) && (rest[1] == '+' || rest[1] == '-')
+            sign_mult = rest[1] == '+' ? -1.0 : 1.0
+            tz_digits = replace(SubString(rest, 2), ":" => "")
+            if ncodeunits(tz_digits) >= 4
+                tz_h = parse(Int, SubString(tz_digits, 1, 2))
+                tz_m = parse(Int, SubString(tz_digits, 3, 4))
+                epoch += sign_mult * (tz_h * 3600.0 + tz_m * 60.0)
+            elseif ncodeunits(tz_digits) == 2
+                tz_h = parse(Int, tz_digits)
+                epoch += sign_mult * (tz_h * 3600.0)
+            end
+        end
+        return epoch
+    catch
+        return nothing
+    end
+end
+
+"""
+Parse a syslog line (RFC3164 `Dec 13 09:15:46 host tag[pid]: msg` or
+ISO-8601 / `journalctl -o short-iso` `2026-12-13T09:15:46-04:00 host tag[pid]: msg`).
+Returns `(timestamp::Float64, tag::String, message::SubString{String})` or `nothing`.
+"""
+function parse_syslog_header(line::AbstractString; ref_year::Int=Dates.year(Dates.now(Dates.UTC)))
+    s = lstrip(line)
+    ncodeunits(s) < 16 && return nothing
+
+    ts = 0.0
+    after_ts = ""
+
+    # Detect ISO-8601 (`YYYY-MM-DD...`) vs RFC3164 (`Mon DD HH:MM:SS ...`)
+    if ncodeunits(s) >= 20 && isdigit(s[1]) && isdigit(s[2]) && isdigit(s[3]) && isdigit(s[4]) && s[5] == '-'
+        sp = findfirst(' ', s)
+        sp === nothing && return nothing
+        ts_val = _parse_iso_syslog_ts(SubString(s, 1, sp - 1))
+        ts_val === nothing && return nothing
+        ts = ts_val
+        after_ts = lstrip(SubString(s, sp + 1))
+    else
+        mon_str = String(SubString(s, 1, 3))
+        month = get(MONTH_MAP, mon_str, 0)
+        month == 0 && return nothing
+        rest1 = lstrip(SubString(s, 4))
+        sp_day = findfirst(' ', rest1)
+        sp_day === nothing && return nothing
+        day = tryparse(Int, SubString(rest1, 1, sp_day - 1))
+        day === nothing && return nothing
+        rest2 = lstrip(SubString(rest1, sp_day + 1))
+        ncodeunits(rest2) < 9 && return nothing
+        hr = tryparse(Int, SubString(rest2, 1, 2))
+        mi = tryparse(Int, SubString(rest2, 4, 5))
+        sc = tryparse(Int, SubString(rest2, 7, 8))
+        (hr === nothing || mi === nothing || sc === nothing) && return nothing
+        ts = try
+            datetime2unix(DateTime(ref_year, month, day, hr, mi, sc))
+        catch
+            return nothing
+        end
+        after_ts = lstrip(SubString(rest2, 9))
+    end
+
+    # Next token is hostname, followed by `tag[pid]: message` or `tag: message`
+    sp_host = findfirst(' ', after_ts)
+    sp_host === nothing && return nothing
+    after_host = lstrip(SubString(after_ts, sp_host + 1))
+    isempty(after_host) && return nothing
+
+    colon = findfirst(':', after_host)
+    colon === nothing && return nothing
+    raw_tag = SubString(after_host, 1, prevind(after_host, colon))
+    br = findfirst('[', raw_tag)
+    tag = String(strip(br === nothing ? raw_tag : SubString(raw_tag, 1, prevind(raw_tag, br))))
+    isempty(tag) && return nothing
+
+    msg_start = nextind(after_host, colon)
+    msg = msg_start <= lastindex(after_host) ? lstrip(SubString(after_host, msg_start)) : SubString(after_host, 1, 0)
+    return (ts, tag, msg)
+end
+
+# ---------------------------------------------------------------------------
+# OpenSSH (`sshd`) Parser
+# ---------------------------------------------------------------------------
+
+function _extract_from_ip_port(msg::AbstractString)::Tuple{Union{String,Nothing},Int32}
+    r = findfirst(" from ", msg)
+    r === nothing && return (nothing, Int32(0))
+    tail = lstrip(SubString(msg, last(r) + 1))
+    sp = findfirst(c -> isspace(c), tail)
+    ip_tok = sp === nothing ? tail : SubString(tail, 1, prevind(tail, sp))
+    ip = _validate_ip(ip_tok)
+    ip === nothing && return (nothing, Int32(0))
+
+    port = Int32(0)
+    if sp !== nothing
+        after_ip = lstrip(SubString(tail, sp))
+        if startswith(after_ip, "port ")
+            p_rest = lstrip(SubString(after_ip, 6))
+            psp = findfirst(c -> !isdigit(c), p_rest)
+            p_tok = psp === nothing ? p_rest : SubString(p_rest, 1, prevind(p_rest, psp))
+            pval = tryparse(Int32, p_tok)
+            pval !== nothing && (port = pval)
+        end
+    end
+    return (ip, port)
+end
+
+function _extract_user_before_from(prefix_stripped::AbstractString)::Tuple{UInt64,Bool,Bool}
+    r = findfirst(" from ", prefix_stripped)
+    r === nothing && return (UInt64(0), false, false)
+    u = strip(SubString(prefix_stripped, 1, first(r) - 1))
+    if startswith(u, "invalid user ")
+        u = strip(SubString(u, 14))
+    end
+    isempty(u) && return (UInt64(0), false, false)
+    is_root = lowercase(u) in ("root", "admin", "administrator")
+    return (hash(u), true, is_root)
+end
+
+"""
+Parse an OpenSSH (`sshd`) syslog/journald line.
+Returns `(event::Union{SSHEvent,Nothing}, ignored::Bool)`.
+"""
+function parse_ssh_result(line::AbstractString; ref_year::Int=Dates.year(Dates.now(Dates.UTC)))::Tuple{Union{SSHEvent,Nothing},Bool}
+    hdr = parse_syslog_header(line; ref_year=ref_year)
+    hdr === nothing && return (nothing, false)
+    ts, tag, msg = hdr
+
+    # Non-sshd lines in /var/log/auth.log (sudo, CRON, systemd-logind) are benign noise
+    startswith(tag, "sshd") || return (nothing, true)
+
+    # 1. Failed password / publickey / keyboard-interactive
+    if startswith(msg, "Failed ")
+        ip, port = _extract_from_ip_port(msg)
+        ip === nothing && return (nothing, false)
+        for_rng = findfirst(" for ", msg)
+        uh, has_u, is_r = for_rng === nothing ? (UInt64(0), false, false) :
+            _extract_user_before_from(SubString(msg, last(for_rng) + 1))
+        kind = occursin("invalid user ", msg) ? :invalid_user : :auth_fail
+        return (SSHEvent(ip, ts, kind, uh, has_u, is_r, port), false)
+    end
+
+    # 2. Invalid user <user> from <IP> [port <PORT>]
+    if startswith(msg, "Invalid user ") || startswith(msg, "input_userauth_request: invalid user ")
+        ip, port = _extract_from_ip_port(msg)
+        ip === nothing && return (nothing, true)
+        prefix_len = startswith(msg, "Invalid user ") ? 14 : 38
+        uh, has_u, is_r = _extract_user_before_from(SubString(msg, prefix_len))
+        return (SSHEvent(ip, ts, :invalid_user, uh, has_u, is_r, port), false)
+    end
+
+    # 3. Accepted publickey/password/... for <user> from <IP> port <PORT>
+    if startswith(msg, "Accepted ")
+        ip, port = _extract_from_ip_port(msg)
+        ip === nothing && return (nothing, false)
+        for_rng = findfirst(" for ", msg)
+        uh, has_u, is_r = for_rng === nothing ? (UInt64(0), false, false) :
+            _extract_user_before_from(SubString(msg, last(for_rng) + 1))
+        return (SSHEvent(ip, ts, :accepted, uh, has_u, is_r, port), false)
+    end
+
+    # 4. Maximum authentication attempts exceeded
+    if occursin("maximum authentication attempts exceeded", msg)
+        ip, port = _extract_from_ip_port(msg)
+        ip === nothing && return (nothing, false)
+        for_rng = findfirst(" for ", msg)
+        uh, has_u, is_r = for_rng === nothing ? (UInt64(0), false, false) :
+            _extract_user_before_from(SubString(msg, last(for_rng) + 1))
+        return (SSHEvent(ip, ts, :max_tries, uh, has_u, is_r, port), false)
+    end
+
+    # 5. Banner / pre-auth timeout
+    if startswith(msg, "Did not receive identification string from ") ||
+       startswith(msg, "Timeout before authentication for ") ||
+       startswith(msg, "banner exchange: Connection from ")
+        ip, port = if occursin(" from ", msg)
+            _extract_from_ip_port("x " * msg)
+        else
+            for_rng = findfirst(" for ", msg)
+            tail = lstrip(SubString(msg, last(for_rng) + 1))
+            sp = findfirst(isspace, tail)
+            tok = sp === nothing ? tail : SubString(tail, 1, prevind(tail, sp))
+            (_validate_ip(tok), Int32(0))
+        end
+        ip === nothing && return (nothing, false)
+        return (SSHEvent(ip, ts, :banner_timeout, UInt64(0), false, false, port), false)
+    end
+
+    # 6. Pre-auth disconnects (Connection closed / Disconnected / Connection reset ... [preauth])
+    if endswith(msg, "[preauth]") && (startswith(msg, "Connection closed") || startswith(msg, "Disconnected from") || startswith(msg, "Connection reset"))
+        # Patterns:
+        # `Connection closed by authenticating user root 203.0.113.5 port 44122 [preauth]`
+        # `Connection closed by invalid user test 203.0.113.5 port 44122 [preauth]`
+        # `Connection closed by 203.0.113.5 port 44122 [preauth]`
+        # `Disconnected from invalid user admin 203.0.113.5 port 44122 [preauth]`
+        tokens = split(msg)
+        ip = nothing
+        port = Int32(0)
+        uh = UInt64(0)
+        has_u = false
+        is_r = false
+        p_idx = findfirst(==("port"), tokens)
+        if p_idx !== nothing && p_idx >= 2
+            ip = _validate_ip(tokens[p_idx - 1])
+            if p_idx < length(tokens)
+                pval = tryparse(Int32, tokens[p_idx + 1])
+                pval !== nothing && (port = pval)
+            end
+            u_idx = findfirst(==("user"), tokens)
+            if u_idx !== nothing && u_idx + 1 < p_idx
+                u_str = tokens[u_idx + 1]
+                uh = hash(u_str)
+                has_u = true
+                is_r = lowercase(u_str) in ("root", "admin", "administrator")
+            end
+        end
+        ip === nothing && return (nothing, false)
+        return (SSHEvent(ip, ts, :preauth_disconnect, uh, has_u, is_r, port), false)
+    end
+
+    # Other informational sshd lines (PAM session opened/closed, listening, normal disconnect)
+    return (nothing, true)
+end
+
+parse_ssh_line(line::AbstractString; kwargs...) = first(parse_ssh_result(line; kwargs...))
+
+# ---------------------------------------------------------------------------
+# SMTP / Mail (Postfix + Dovecot) Parser
+# ---------------------------------------------------------------------------
+
+function _extract_postfix_bracket_ip(msg::AbstractString)::Union{String,Nothing}
+    # Scan bracketed tokens `host[IP]` or `unknown[IPv6:2001:db8::1]`
+    pos = firstindex(msg)
+    last_i = lastindex(msg)
+    while pos <= last_i
+        lb = findnext('[', msg, pos)
+        lb === nothing && break
+        rb = findnext(']', msg, nextind(msg, lb))
+        rb === nothing && break
+        candidate = SubString(msg, nextind(msg, lb), prevind(msg, rb))
+        ip = _validate_ip(candidate)
+        ip !== nothing && return ip
+        pos = nextind(msg, rb)
+    end
+    return nothing
+end
+
+function _extract_angle_or_kv(msg::AbstractString, key::AbstractString)::Union{String,Nothing}
+    r = findfirst(key, msg)
+    r === nothing && return nothing
+    tail = SubString(msg, last(r) + 1)
+    isempty(tail) && return nothing
+    if tail[1] == '<'
+        gt = findfirst('>', tail)
+        gt === nothing && return nothing
+        val = strip(SubString(tail, 2, prevind(tail, gt)))
+        return isempty(val) ? nothing : String(val)
+    else
+        stop = findfirst(c -> isspace(c) || c == ',' || c == ';', tail)
+        val = strip(stop === nothing ? tail : SubString(tail, 1, prevind(tail, stop)))
+        return isempty(val) ? nothing : String(val)
+    end
+end
+
+"""
+Parse a Postfix or Dovecot syslog/journald line.
+Returns `(event::Union{SMTPEvent,Nothing}, ignored::Bool)`.
+"""
+function parse_smtp_result(line::AbstractString; ref_year::Int=Dates.year(Dates.now(Dates.UTC)))::Tuple{Union{SMTPEvent,Nothing},Bool}
+    hdr = parse_syslog_header(line; ref_year=ref_year)
+    hdr === nothing && return (nothing, false)
+    ts, tag, msg = hdr
+
+    if startswith(tag, "postfix")
+        # 1. SASL authentication failed
+        if occursin("SASL ", msg) && occursin("authentication failed", msg)
+            ip = _extract_postfix_bracket_ip(msg)
+            ip === nothing && return (nothing, false)
+            acct = _extract_angle_or_kv(msg, "sasl_username=")
+            ah = acct === nothing ? UInt64(0) : hash(lowercase(acct))
+            return (SMTPEvent(ip, ts, :postfix, :sasl_fail, ah, acct !== nothing), false)
+        end
+
+        # 2. NOQUEUE: reject: RCPT/MAIL/HELO ... 5xx or 4xx
+        if startswith(msg, "NOQUEUE: reject:")
+            ip = _extract_postfix_bracket_ip(msg)
+            ip === nothing && return (nothing, false)
+            acct = something(_extract_angle_or_kv(msg, "to="), something(_extract_angle_or_kv(msg, "from="), ""))
+            has_a = !isempty(acct)
+            ah = has_a ? hash(lowercase(acct)) : UInt64(0)
+            # Detect 4xx vs 5xx status code after `]: `
+            br_col = findfirst("]: ", msg)
+            code_kind = :rcpt_reject_5xx
+            if br_col !== nothing
+                after_br = lstrip(SubString(msg, last(br_col) + 1))
+                if !isempty(after_br) && after_br[1] == '4'
+                    code_kind = :tempfail_4xx
+                end
+            end
+            return (SMTPEvent(ip, ts, :postfix, code_kind, ah, has_a), false)
+        end
+
+        # 3. Pre-auth / mid-handshake lost connection
+        if startswith(msg, "lost connection after ")
+            # `lost connection after DATA/QUIT` is benign; AUTH/EHLO/HELO/CONNECT/STARTTLS/RCPT/UNKNOWN is suspicious
+            if !startswith(msg, "lost connection after QUIT")
+                ip = _extract_postfix_bracket_ip(msg)
+                ip === nothing && return (nothing, true)
+                return (SMTPEvent(ip, ts, :postfix, :lost_conn_preauth, UInt64(0), false), false)
+            end
+            return (nothing, true)
+        end
+
+        # 4. Protocol errors / pipelining / flood errors
+        if startswith(msg, "too many errors after ") ||
+           startswith(msg, "improper command pipelining ") ||
+           occursin("non-SMTP command from ", msg)
+            ip = _extract_postfix_bracket_ip(msg)
+            ip === nothing && return (nothing, false)
+            return (SMTPEvent(ip, ts, :postfix, :proto_error, UInt64(0), false), false)
+        end
+
+        # 5. Session timeout
+        if startswith(msg, "timeout after ")
+            ip = _extract_postfix_bracket_ip(msg)
+            ip === nothing && return (nothing, true)
+            return (SMTPEvent(ip, ts, :postfix, :timeout, UInt64(0), false), false)
+        end
+
+        # 6. Accepted queue assignment (`<QUEUEID>: client=host[IP]...`)
+        if occursin(": client=", msg) || startswith(msg, "client=")
+            ip = _extract_postfix_bracket_ip(msg)
+            ip === nothing && return (nothing, true)
+            acct = _extract_angle_or_kv(msg, "sasl_username=")
+            ah = acct === nothing ? UInt64(0) : hash(lowercase(acct))
+            return (SMTPEvent(ip, ts, :postfix, :auth_ok, ah, acct !== nothing), false)
+        end
+
+        # Other benign postfix lines (connect from, disconnect from, qmgr, cleanup)
+        return (nothing, true)
+    elseif startswith(tag, "dovecot")
+        rip_raw = _extract_angle_or_kv(msg, "rip=")
+        rip_raw === nothing && return (nothing, true)
+        ip = _validate_ip(rip_raw)
+        ip === nothing && return (nothing, false)
+
+        acct = _extract_angle_or_kv(msg, "user=")
+        has_a = acct !== nothing
+        ah = has_a ? hash(lowercase(acct)) : UInt64(0)
+
+        if occursin("Aborted login", msg) && (occursin("auth failed", msg) || occursin("disallowed", msg))
+            return (SMTPEvent(ip, ts, :dovecot, :sasl_fail, ah, has_a), false)
+        elseif occursin("Login: user=", msg)
+            return (SMTPEvent(ip, ts, :dovecot, :auth_ok, ah, has_a), false)
+        elseif occursin("Disconnected: Inactivity", msg)
+            return (SMTPEvent(ip, ts, :dovecot, :timeout, ah, has_a), false)
+        elseif occursin("Disconnected", msg) && (occursin("no auth attempts", msg) || occursin("auth process broken", msg))
+            return (SMTPEvent(ip, ts, :dovecot, :lost_conn_preauth, ah, has_a), false)
+        end
+        return (nothing, true)
+    end
+
+    # Unrelated syslog facility in mail.log
+    return (nothing, true)
+end
+
+parse_smtp_line(line::AbstractString; kwargs...) = first(parse_smtp_result(line; kwargs...))
+
+"""
+Unified dispatcher returning `(event::Union{ServiceEvent,Nothing}, ignored::Bool)`
+for `:auto`, `:combined`, `:caddy_json`, `:syslog_ssh`, or `:syslog_smtp`.
+"""
+function parse_service_line(
+    line::AbstractString;
+    format::Symbol=:auto,
+    ref_year::Int=Dates.year(Dates.now(Dates.UTC)),
+)::Tuple{Union{ServiceEvent,Nothing},Bool}
+    isempty(strip(line)) && return (nothing, true)
+    if format === :syslog_ssh
+        return parse_ssh_result(line; ref_year=ref_year)
+    elseif format === :syslog_smtp
+        return parse_smtp_result(line; ref_year=ref_year)
+    else
+        ev = parse_log_line(line; format=format)
+        return (ev, false)
+    end
+end
+
+end # module Parser

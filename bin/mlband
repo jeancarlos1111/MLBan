@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "${SOURCE}" ]]; do
+    DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+    SOURCE="$(readlink "${SOURCE}")"
+    [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+CONFIG_PATH="${MLBAN_CONFIG:-${ROOT_DIR}/config/mlban.toml}"
+APP_DAEMON_BIN="${MLBAN_APP_DAEMON_BIN:-${ROOT_DIR}/build/mlban_app/bin/mlband}"
+APP_BIN="${MLBAN_APP_BIN:-${ROOT_DIR}/build/mlban_app/bin/mlban}"
+SYSIMAGE_PATH="${MLBAN_SYSIMAGE:-${ROOT_DIR}/build/mlban_sysimage.so}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -c|--config)
+            CONFIG_PATH="$2"
+            shift 2
+            ;;
+        --sysimage)
+            SYSIMAGE_PATH="$2"
+            shift 2
+            ;;
+        *)
+            echo "Usage: mlband [--config path/to/mlban.toml] [--sysimage path/to/sysimage.so]" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [[ -x "${APP_DAEMON_BIN}" ]]; then
+    export JULIA_NUM_THREADS="${JULIA_NUM_THREADS:-auto}"
+    exec "${APP_DAEMON_BIN}" --config "${CONFIG_PATH}"
+fi
+
+if [[ -x "${APP_BIN}" ]]; then
+    export JULIA_NUM_THREADS="${JULIA_NUM_THREADS:-auto}"
+    exec "${APP_BIN}" --daemon --config "${CONFIG_PATH}"
+fi
+
+JULIA_ARGS=(--project="${ROOT_DIR}" --threads=auto --startup-file=no)
+if [[ -f "${SYSIMAGE_PATH}" ]]; then
+    JULIA_ARGS+=(-J "${SYSIMAGE_PATH}")
+fi
+
+exec julia "${JULIA_ARGS[@]}" -e 'using MLBan; exit(MLBan.run_daemon(ARGS))' -- --config "${CONFIG_PATH}"

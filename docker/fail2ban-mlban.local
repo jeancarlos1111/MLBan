@@ -1,0 +1,35 @@
+# fail2ban multi-service jails for isolated Docker E2E test container
+# Uses fail2ban's built-in `dummy` firewall action (no NET_ADMIN needed) + real `mlban-hook[service=...]`
+
+[sshd]
+enabled = false
+
+[mlban-http]
+enabled = true
+filter =
+backend = auto
+maxretry = 1
+bantime = 5
+findtime = 600
+action = dummy
+         mlban-hook[service=http]
+
+[mlban-ssh]
+enabled = true
+filter =
+backend = auto
+maxretry = 1
+bantime = 5
+findtime = 600
+action = dummy
+         mlban-hook[service=ssh]
+
+[mlban-smtp]
+enabled = true
+filter =
+backend = auto
+maxretry = 1
+bantime = 5
+findtime = 600
+action = dummy
+         mlban-hook[service=smtp]
