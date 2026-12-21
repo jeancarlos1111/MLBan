@@ -3,11 +3,11 @@ module Parser
 using Dates
 using JSON3
 using Sockets
-using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent
+using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, VPNEvent, ServiceEvent
 
 export parse_log_line, parse_combined_line, parse_caddy_json_line,
        parse_syslog_header, parse_ssh_line, parse_smtp_line, parse_ftp_line,
-       parse_ftp_result, parse_service_line
+       parse_ftp_result, parse_vpn_line, parse_vpn_result, parse_service_line
 
 const MONTH_MAP = Dict{String,Int}(
     "Jan" => 1, "Feb" => 2, "Mar" => 3, "Apr" => 4,
@@ -881,9 +881,333 @@ end
 
 parse_ftp_line(line::AbstractString; kwargs...) = first(parse_ftp_result(line; kwargs...))
 
+# ---------------------------------------------------------------------------
+# VPN (OpenVPN + WireGuard) Parser
+# ---------------------------------------------------------------------------
+
+function _parse_ip_port_token(tok::AbstractString)::Tuple{Union{String,Nothing},Int32}
+    s = strip(tok)
+    isempty(s) && return (nothing, Int32(0))
+    # Strip OpenVPN address family prefixes `[AF_INET]` / `[AF_INET6]`
+    if startswith(s, "[AF_INET6]")
+        s = SubString(s, 11)
+    elseif startswith(s, "[AF_INET]")
+        s = SubString(s, 10)
+    end
+    # Strip surrounding parentheses or trailing punctuation
+    while !isempty(s) && (first(s) == '(' || first(s) == '\'' || first(s) == '"')
+        s = SubString(s, nextind(s, firstindex(s)))
+    end
+    while !isempty(s) && (last(s) in (')', ',', ';', '.', '\'', '"'))
+        s = SubString(s, firstindex(s), prevind(s, lastindex(s)))
+    end
+    isempty(s) && return (nothing, Int32(0))
+
+    port = Int32(0)
+    ip_part = s
+    if startswith(s, '[')
+        rb = findfirst(']', s)
+        rb === nothing && return (nothing, Int32(0))
+        ip_part = SubString(s, 2, prevind(s, rb))
+        if rb < lastindex(s)
+            after_rb = SubString(s, nextind(s, rb))
+            if startswith(after_rb, ':')
+                p = tryparse(Int32, SubString(after_rb, 2))
+                p !== nothing && (0 <= p <= 65535) && (port = p)
+            end
+        end
+    else
+        # Check IPv4:port or bare IPv6
+        n_col = count(':', s)
+        if n_col == 1
+            col = findfirst(':', s)
+            ip_part = SubString(s, 1, prevind(s, col))
+            p = tryparse(Int32, SubString(s, nextind(s, col)))
+            p !== nothing && (0 <= p <= 65535) && (port = p)
+        end
+    end
+    ip = _validate_ip(ip_part)
+    ip === nothing && return (nothing, Int32(0))
+    return (ip, port)
+end
+
+function _extract_openvpn_ip_port(msg::AbstractString)::Tuple{Union{String,Nothing},Int32,String}
+    # Pattern 1: `[AF_INET]203.0.113.5:51234` or `[AF_INET6]2001:db8::1:51234`
+    for marker in ("[AF_INET6]", "[AF_INET]")
+        r = findfirst(marker, msg)
+        if r !== nothing
+            tail = SubString(msg, first(r))
+            sp = findfirst(c -> isspace(c) || c == ')' || c == ',', tail)
+            tok = sp === nothing ? tail : SubString(tail, 1, prevind(tail, sp))
+            ip, port = _parse_ip_port_token(tok)
+            ip !== nothing && return (ip, port, "")
+        end
+    end
+    # Pattern 2: `peer_cn/203.0.113.5:51234` or leading `203.0.113.5:51234 `
+    sp1 = findfirst(' ', msg)
+    first_tok = sp1 === nothing ? msg : SubString(msg, 1, prevind(msg, sp1))
+    sl = findlast('/', first_tok)
+    if sl !== nothing
+        cand_peer = String(strip(SubString(first_tok, 1, prevind(first_tok, sl))))
+        ip, port = _parse_ip_port_token(SubString(first_tok, nextind(first_tok, sl)))
+        ip !== nothing && return (ip, port, cand_peer)
+    else
+        ip, port = _parse_ip_port_token(first_tok)
+        ip !== nothing && return (ip, port, "")
+    end
+    # Pattern 3: `SENT CONTROL [peer]: ...` or `from [AF_INET]...` or `from 1.2.3.4:port`
+    r_from = findfirst(" from ", msg)
+    if r_from !== nothing
+        tail = lstrip(SubString(msg, last(r_from) + 1))
+        sp = findfirst(c -> isspace(c), tail)
+        tok = sp === nothing ? tail : SubString(tail, 1, prevind(tail, sp))
+        ip, port = _parse_ip_port_token(tok)
+        ip !== nothing && return (ip, port, "")
+    end
+    # Pattern 4: scan tokens for `ip:port`
+    for tok in split(msg)
+        occursin(':', tok) || continue
+        ip, port = _parse_ip_port_token(tok)
+        ip !== nothing && return (ip, port, "")
+    end
+    return (nothing, Int32(0), "")
+end
+
+function _extract_openvpn_peer(msg::AbstractString, fallback_peer::AbstractString)::String
+    !isempty(fallback_peer) && return String(fallback_peer)
+    for prefix in ("user '", "username '", "user \"", "username \"", "CN=", "SENT CONTROL [")
+        r = findfirst(prefix, msg)
+        r === nothing && continue
+        tail = SubString(msg, last(r) + 1)
+        end_c = if endswith(prefix, '\'')
+            '\''
+        elseif endswith(prefix, '"')
+            '"'
+        elseif endswith(prefix, '[')
+            ']'
+        else
+            ','
+        end
+        stop = findfirst(c -> c == end_c || isspace(c), tail)
+        u = stop === nothing ? tail : SubString(tail, 1, prevind(tail, stop))
+        su = String(strip(u))
+        !isempty(su) && return su
+    end
+    return ""
+end
+
+function _parse_openvpn_body(ts::Float64, msg::AbstractString)::Tuple{Union{VPNEvent,Nothing},Bool}
+    ip, port, fallback_peer = _extract_openvpn_ip_port(msg)
+    ip === nothing && return (nothing, true)
+
+    peer = _extract_openvpn_peer(msg, fallback_peer)
+    has_p = !isempty(peer)
+    ph = has_p ? hash(lowercase(peer)) : UInt64(0)
+    low = lowercase(msg)
+    is_tcp = occursin("tcp", low)
+
+    if occursin("peer connection initiated with", low) ||
+       occursin("initialization sequence completed", low) ||
+       occursin("authentication succeeded", low)
+        return (VPNEvent(ip, ts, :openvpn, :session_ok, ph, has_p, port, is_tcp), false)
+    elseif occursin("packet hmac authentication failed", low) ||
+           occursin("tls-crypt unwrap error", low) ||
+           occursin("tls-auth", low) && occursin("fail", low)
+        return (VPNEvent(ip, ts, :openvpn, :mac_tls_fail, ph, has_p, port, is_tcp), false)
+    elseif occursin("auth_failed", low) ||
+           occursin("auth username/password verification failed", low) ||
+           occursin("failed to authenticate", low) ||
+           occursin("verify error:", low) ||
+           occursin("tls auth error", low)
+        return (VPNEvent(ip, ts, :openvpn, :auth_fail, ph, has_p, port, is_tcp), false)
+    elseif occursin("tls key negotiation failed to occur", low) ||
+           occursin("inactivity timeout", low)
+        return (VPNEvent(ip, ts, :openvpn, :handshake_timeout, ph, has_p, port, is_tcp), false)
+    elseif occursin("tls handshake failed", low) ||
+           occursin("tls error:", low) ||
+           occursin("openssl: error:", low)
+        return (VPNEvent(ip, ts, :openvpn, :handshake_fail, ph, has_p, port, is_tcp), false)
+    elseif occursin("bad packet id", low) ||
+           occursin("pid_err", low) ||
+           occursin("replay", low) ||
+           occursin("malformed", low)
+        return (VPNEvent(ip, ts, :openvpn, :proto_anomaly, ph, has_p, port, is_tcp), false)
+    elseif occursin("connection reset", low) ||
+           occursin("non-existing tls session", low) ||
+           occursin("unknown opcode", low)
+        return (VPNEvent(ip, ts, :openvpn, :preauth_drop, ph, has_p, port, is_tcp), false)
+    end
+    return (nothing, true)
+end
+
+function _extract_wg_peer_and_ip(msg::AbstractString)::Tuple{Union{String,Nothing},Int32,String}
+    peer = ""
+    r_peer = findfirst("peer ", msg)
+    if r_peer !== nothing
+        tail = SubString(msg, last(r_peer) + 1)
+        sp = findfirst(c -> isspace(c) || c == '(' || c == ',', tail)
+        pid = sp === nothing ? tail : SubString(tail, 1, prevind(tail, sp))
+        !isempty(pid) && (peer = "wg_peer_" * String(strip(pid)))
+    end
+
+    # Pattern 1: `from peer <N> (ip:port)` or last `(...ip:port...)` (avoids matching inner src IP in `unallowed src IP (10.x) from peer N (remote:port)`)
+    r_from = findlast(" from ", msg)
+    search_region = r_from === nothing ? msg : SubString(msg, last(r_from) + 1)
+
+    lp = findfirst('(', search_region)
+    while lp !== nothing
+        rp = findnext(')', search_region, nextind(search_region, lp))
+        rp === nothing && break
+        inside = SubString(search_region, nextind(search_region, lp), prevind(search_region, rp))
+        ip, port = _parse_ip_port_token(inside)
+        ip !== nothing && return (ip, port, peer)
+        lp = findnext('(', search_region, nextind(search_region, rp))
+    end
+
+    # Pattern 2: `from <ip:port>`
+    if r_from !== nothing
+        tail = lstrip(search_region)
+        sp = findfirst(c -> isspace(c), tail)
+        tok = sp === nothing ? tail : SubString(tail, 1, prevind(tail, sp))
+        ip, port = _parse_ip_port_token(tok)
+        ip !== nothing && return (ip, port, peer)
+    end
+
+    # Pattern 3: fallback any `(...ip:port...)` in full message (e.g. `Handshake for peer 9 (ip:port) did not complete`)
+    lp2 = findfirst('(', msg)
+    while lp2 !== nothing
+        rp2 = findnext(')', msg, nextind(msg, lp2))
+        rp2 === nothing && break
+        inside = SubString(msg, nextind(msg, lp2), prevind(msg, rp2))
+        ip, port = _parse_ip_port_token(inside)
+        ip !== nothing && return (ip, port, peer)
+        lp2 = findnext('(', msg, nextind(msg, rp2))
+    end
+    return (nothing, Int32(0), peer)
+end
+
+function _parse_wireguard_body(ts::Float64, msg::AbstractString)::Tuple{Union{VPNEvent,Nothing},Bool}
+    ip, port, peer = _extract_wg_peer_and_ip(msg)
+    ip === nothing && return (nothing, true)
+
+    has_p = !isempty(peer)
+    ph = has_p ? hash(peer) : UInt64(0)
+    low = lowercase(msg)
+
+    if occursin("invalid mac1", low) || occursin("invalid cookie", low)
+        return (VPNEvent(ip, ts, :wireguard, :mac_tls_fail, ph, has_p, port, false), false)
+    elseif occursin("invalid handshake", low)
+        return (VPNEvent(ip, ts, :wireguard, :handshake_fail, ph, has_p, port, false), false)
+    elseif occursin("unallowed src ip", low) || occursin("invalid packet", low)
+        return (VPNEvent(ip, ts, :wireguard, :proto_anomaly, ph, has_p, port, false), false)
+    elseif occursin("did not complete after", low) || occursin("handshake for peer", low) && occursin("retrying", low)
+        return (VPNEvent(ip, ts, :wireguard, :handshake_timeout, ph, has_p, port, false), false)
+    elseif occursin("receiving handshake initiation from peer", low) ||
+           occursin("sending handshake response to peer", low) ||
+           occursin("receiving handshake response from peer", low) ||
+           occursin("receiving keepalive packet from peer", low)
+        return (VPNEvent(ip, ts, :wireguard, :session_ok, ph, has_p, port, false), false)
+    elseif occursin("dropping handshake", low) || occursin("under load", low)
+        return (VPNEvent(ip, ts, :wireguard, :preauth_drop, ph, has_p, port, false), false)
+    end
+    return (nothing, true)
+end
+
+function _parse_openvpn_native_header(line::AbstractString)
+    s = lstrip(line)
+    ncodeunits(s) < 20 && return nothing
+    # Format A: `2026-12-13 09:15:46 ...` or `2026-12-13T09:15:46Z ...`
+    if isdigit(s[1]) && isdigit(s[2]) && isdigit(s[3]) && isdigit(s[4]) && s[5] == '-'
+        if ncodeunits(s) >= 20 && (s[11] == ' ' || s[11] == 'T')
+            ts_end = s[11] == ' ' ? 19 : something(findfirst(' ', s), ncodeunits(s) + 1) - 1
+            ts_str = replace(SubString(s, 1, ts_end), ' ' => 'T')
+            ts = _parse_iso_syslog_ts(ts_str)
+            ts === nothing && return nothing
+            rest = ts_end < lastindex(s) ? lstrip(SubString(s, nextind(s, ts_end))) : SubString(s, 1, 0)
+            return (ts, rest)
+        end
+    end
+    # Format B: `Sun Dec 13 09:15:46 2026 ...`
+    if ncodeunits(s) >= 25 && s[4] == ' '
+        mon_str = String(SubString(s, 5, 7))
+        month = get(MONTH_MAP, mon_str, 0)
+        month == 0 && return nothing
+        rest1 = lstrip(SubString(s, 8))
+        sp_day = findfirst(' ', rest1)
+        sp_day === nothing && return nothing
+        day = tryparse(Int, SubString(rest1, 1, sp_day - 1))
+        day === nothing && return nothing
+        rest2 = lstrip(SubString(rest1, sp_day + 1))
+        ncodeunits(rest2) < 14 && return nothing
+        hr = tryparse(Int, SubString(rest2, 1, 2))
+        mi = tryparse(Int, SubString(rest2, 4, 5))
+        sc = tryparse(Int, SubString(rest2, 7, 8))
+        (hr === nothing || mi === nothing || sc === nothing) && return nothing
+        rest3 = lstrip(SubString(rest2, 9))
+        sp_yr = findfirst(' ', rest3)
+        sp_yr === nothing && return nothing
+        yr = tryparse(Int, SubString(rest3, 1, sp_yr - 1))
+        (yr === nothing || yr < 1970 || yr > 2100) && return nothing
+        ts = try
+            datetime2unix(DateTime(yr, month, day, hr, mi, sc))
+        catch
+            return nothing
+        end
+        msg = lstrip(SubString(rest3, sp_yr + 1))
+        return (ts, msg)
+    end
+    return nothing
+end
+
+"""
+Parse a VPN log line from OpenVPN (syslog/journald or native `/var/log/openvpn/*.log`)
+or WireGuard (kernel syslog / `journalctl -k` / `dmesg`).
+Returns `(event::Union{VPNEvent,Nothing}, ignored::Bool)`.
+"""
+function parse_vpn_result(line::AbstractString; ref_year::Int=Dates.year(Dates.now(Dates.UTC)))::Tuple{Union{VPNEvent,Nothing},Bool}
+    # 1. Syslog / journald header (covers OpenVPN syslog + WireGuard kernel logs)
+    hdr = parse_syslog_header(line; ref_year=ref_year)
+    if hdr !== nothing
+        ts, tag, msg = hdr
+        ltag = lowercase(tag)
+        lmsg = lowercase(msg)
+        if occursin("wireguard:", lmsg) || startswith(ltag, "wireguard")
+            return _parse_wireguard_body(ts, msg)
+        elseif startswith(ltag, "openvpn") || startswith(ltag, "ovpn")
+            return _parse_openvpn_body(ts, msg)
+        end
+        return (nothing, true)
+    end
+
+    # 2. Raw dmesg line (`[12345.678901] wireguard: wg0: ...`)
+    s = lstrip(line)
+    if startswith(s, '[') && occursin("wireguard:", lowercase(s))
+        rb = findfirst(']', s)
+        if rb !== nothing && rb < lastindex(s)
+            msg = lstrip(SubString(s, nextind(s, rb)))
+            return _parse_wireguard_body(time(), msg)
+        end
+    end
+
+    # 3. Native OpenVPN file header (`2026-12-13 09:15:46 ...` or `Sun Dec 13 09:15:46 2026 ...`)
+    ovpn = _parse_openvpn_native_header(s)
+    if ovpn !== nothing
+        ts, msg = ovpn
+        if occursin("wireguard:", lowercase(msg))
+            return _parse_wireguard_body(ts, msg)
+        end
+        return _parse_openvpn_body(ts, msg)
+    end
+
+    return (nothing, false)
+end
+
+parse_vpn_line(line::AbstractString; kwargs...) = first(parse_vpn_result(line; kwargs...))
+
 """
 Unified dispatcher returning `(event::Union{ServiceEvent,Nothing}, ignored::Bool)`
-for `:auto`, `:combined`, `:caddy_json`, `:syslog_ssh`, `:syslog_smtp`, `:syslog_ftp`, or `:vsftpd`.
+for `:auto`, `:combined`, `:caddy_json`, `:syslog_ssh`, `:syslog_smtp`, `:syslog_ftp`, `:vsftpd`,
+`:syslog_vpn`, `:openvpn`, or `:wireguard`.
 """
 function parse_service_line(
     line::AbstractString;
@@ -897,6 +1221,8 @@ function parse_service_line(
         return parse_smtp_result(line; ref_year=ref_year)
     elseif format === :syslog_ftp || format === :vsftpd
         return parse_ftp_result(line; ref_year=ref_year)
+    elseif format === :syslog_vpn || format === :openvpn || format === :wireguard
+        return parse_vpn_result(line; ref_year=ref_year)
     else
         ev = parse_log_line(line; format=format)
         return (ev, false)

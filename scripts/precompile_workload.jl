@@ -49,6 +49,7 @@ try
             ["--socket", sock_path, "retrain", "--service", "http"],
             ["--socket", sock_path, "intel-reload"],
             ["--socket", sock_path, "alert-test"],
+            ["--socket", sock_path, "crowdsec-status"],
             ["--socket", sock_path, "metrics"],
             ["--socket", sock_path, "metrics", "--raw"],
         )

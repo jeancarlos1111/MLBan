@@ -2,17 +2,18 @@ module Types
 
 using Sockets
 
-export SUPPORTED_SERVICES, NUM_FEATURES, NUM_ROBUST,
-       HTTP_FEATURE_NAMES, SSH_FEATURE_NAMES, SMTP_FEATURE_NAMES, FTP_FEATURE_NAMES, FEATURE_NAMES, SERVICE_FEATURE_NAMES,
-       feature_names_for,
-       LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent,
+export SUPPORTED_SERVICES, NUM_FEATURES, NUM_ROBUST, SEQ_DIM,
+       HTTP_FEATURE_NAMES, SSH_FEATURE_NAMES, SMTP_FEATURE_NAMES, FTP_FEATURE_NAMES, VPN_FEATURE_NAMES,
+       FEATURE_NAMES, SERVICE_FEATURE_NAMES, feature_names_for,
+       LogEntry, SSHEvent, SMTPEvent, FTPEvent, VPNEvent, ServiceEvent,
        FeatureVector, RobustSignals, SubnetSignals, ZERO_ROBUST, ZERO_SUBNET,
        IPIntelContext, EMPTY_INTEL,
        Decision, ModelMetrics, CIDRRange, ip_in_cidr, cidr_overlaps
 
-const SUPPORTED_SERVICES = (:http, :ssh, :smtp, :ftp)
+const SUPPORTED_SERVICES = (:http, :ssh, :smtp, :ftp, :vpn)
 const NUM_FEATURES = 16
 const NUM_ROBUST = 8
+const SEQ_DIM = 8
 
 const HTTP_FEATURE_NAMES = (
     :req_rate_10s,
@@ -90,6 +91,25 @@ const FTP_FEATURE_NAMES = (
     :port_churn_log,
 )
 
+const VPN_FEATURE_NAMES = (
+    :event_rate_short,
+    :event_rate_med,
+    :burst_ratio,
+    :ip_vs_global_rate_ratio,
+    :handshake_fail_ratio,
+    :auth_fail_ratio,
+    :unique_peer_ratio,
+    :peer_entropy,
+    :tls_crypt_mac_fail_ratio,
+    :preauth_drop_ratio,
+    :proto_anomaly_ratio,
+    :zero_tunnel_flag,
+    :iat_mean_ms,
+    :iat_cv,
+    :handshake_timeout_ratio,
+    :port_proto_churn_log,
+)
+
 const FEATURE_NAMES = HTTP_FEATURE_NAMES
 
 const SERVICE_FEATURE_NAMES = Dict{Symbol,NTuple{NUM_FEATURES,Symbol}}(
@@ -97,12 +117,14 @@ const SERVICE_FEATURE_NAMES = Dict{Symbol,NTuple{NUM_FEATURES,Symbol}}(
     :ssh  => SSH_FEATURE_NAMES,
     :smtp => SMTP_FEATURE_NAMES,
     :ftp  => FTP_FEATURE_NAMES,
+    :vpn  => VPN_FEATURE_NAMES,
 )
 
 @inline function feature_names_for(service::Symbol)::NTuple{NUM_FEATURES,Symbol}
     service === :ssh && return SSH_FEATURE_NAMES
     service === :smtp && return SMTP_FEATURE_NAMES
     service === :ftp && return FTP_FEATURE_NAMES
+    service === :vpn && return VPN_FEATURE_NAMES
     return HTTP_FEATURE_NAMES
 end
 
@@ -166,7 +188,23 @@ struct FTPEvent
     src_port::Int32
 end
 
-const ServiceEvent = Union{LogEntry,SSHEvent,SMTPEvent,FTPEvent}
+"""
+Parsed VPN security event (`OpenVPN` or `WireGuard`) from native log, syslog, or kernel journal.
+`engine` ∈ (:openvpn, :wireguard)
+`kind` ∈ (:session_ok, :auth_fail, :handshake_fail, :mac_tls_fail, :preauth_drop, :proto_anomaly, :handshake_timeout)
+"""
+struct VPNEvent
+    ip::String
+    timestamp::Float64
+    engine::Symbol
+    kind::Symbol
+    peer_hash::UInt64
+    has_peer::Bool
+    src_port::Int32
+    is_tcp::Bool
+end
+
+const ServiceEvent = Union{LogEntry,SSHEvent,SMTPEvent,FTPEvent,VPNEvent}
 
 """
 Fixed-size 16-feature vector for ML inference across any service pipeline.
@@ -221,10 +259,32 @@ struct Decision
     reason::String
     features::FeatureVector
     robust::RobustSignals
-    member::Symbol           # :hybrid, :robust, :subnet, :vote, :intel, :geoip, :manual, :warmup, :allow
+    member::Symbol           # :hybrid, :sequence, :robust, :subnet, :vote, :intel, :geoip, :cluster, :manual, :warmup, :allow
     country::String
     asn::UInt32
     intel_feeds::String
+    score_seq::Float32       # NaN32 when sequence model is not active
+    node_id::String
+end
+
+function Decision(
+    service::Symbol,
+    ip::String,
+    timestamp::Float64,
+    score_if::Float32,
+    score_sup::Float32,
+    score_final::Float32,
+    threshold_used::Float32,
+    action::Symbol,
+    reason::String,
+    features::FeatureVector,
+    robust::RobustSignals,
+    member::Symbol,
+    country::String,
+    asn::UInt32,
+    intel_feeds::String,
+)
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, country, asn, intel_feeds, NaN32, "")
 end
 
 function Decision(
@@ -241,7 +301,7 @@ function Decision(
     robust::RobustSignals,
     member::Symbol,
 )
-    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, "", UInt32(0), "")
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, "", UInt32(0), "", NaN32, "")
 end
 
 function Decision(
@@ -256,7 +316,7 @@ function Decision(
     reason::String,
     features::FeatureVector,
 )
-    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, ZERO_ROBUST, :hybrid, "", UInt32(0), "")
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, ZERO_ROBUST, :hybrid, "", UInt32(0), "", NaN32, "")
 end
 
 """

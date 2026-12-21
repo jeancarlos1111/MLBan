@@ -3,11 +3,15 @@ module Storage
 using SQLite
 using DBInterface
 using JSON3
-using ..Types: FeatureVector, Decision, ModelMetrics, NUM_FEATURES, feature_names_for
+using ..Types: FeatureVector, Decision, ModelMetrics, NUM_FEATURES, SEQ_DIM, feature_names_for
 
 export SQLiteStore, open_store, close_store!, record_decision!, record_feedback!,
-       record_feedback_for_ip!, fetch_feedback_rows, fetch_attack_canary, fetch_recent_decisions,
-       fetch_ip_history, record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions
+       record_feedback_for_ip!, fetch_feedback_rows, fetch_feedback_sequences, fetch_attack_canary,
+       fetch_recent_decisions, fetch_ip_history, record_model_run!, feedback_counts,
+       last_ban_timestamp, services_with_decisions,
+       upsert_cluster_node!, fetch_cluster_nodes, record_cluster_policy!,
+       fetch_cluster_policies_since, count_distinct_ban_nodes,
+       fetch_decisions_timeseries, fetch_observability_summary
 
 mutable struct SQLiteStore
     db::SQLite.DB
@@ -49,6 +53,9 @@ function open_store(path::AbstractString)::SQLiteStore
         "ALTER TABLE decisions ADD COLUMN country TEXT NOT NULL DEFAULT '';",
         "ALTER TABLE decisions ADD COLUMN asn INTEGER NOT NULL DEFAULT 0;",
         "ALTER TABLE decisions ADD COLUMN intel_feeds TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE decisions ADD COLUMN score_seq REAL;",
+        "ALTER TABLE decisions ADD COLUMN seq_json TEXT NOT NULL DEFAULT '';",
+        "ALTER TABLE decisions ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local';",
     )
         try
             DBInterface.execute(db, alter_sql)
@@ -56,6 +63,7 @@ function open_store(path::AbstractString)::SQLiteStore
         end
     end
     DBInterface.execute(db, "CREATE INDEX IF NOT EXISTS idx_decisions_svc_ip_ts ON decisions(service, ip, timestamp DESC);")
+    DBInterface.execute(db, "CREATE INDEX IF NOT EXISTS idx_decisions_ts ON decisions(timestamp DESC);")
 
     DBInterface.execute(db, """
         CREATE TABLE IF NOT EXISTS feedback (
@@ -66,9 +74,20 @@ function open_store(path::AbstractString)::SQLiteStore
             label INTEGER NOT NULL,
             source TEXT NOT NULL,
             created_at REAL NOT NULL,
-            features_json TEXT NOT NULL
+            features_json TEXT NOT NULL,
+            node_id TEXT NOT NULL DEFAULT 'local',
+            seq_json TEXT NOT NULL DEFAULT ''
         );
     """)
+    for alter_sql in (
+        "ALTER TABLE feedback ADD COLUMN node_id TEXT NOT NULL DEFAULT 'local';",
+        "ALTER TABLE feedback ADD COLUMN seq_json TEXT NOT NULL DEFAULT '';",
+    )
+        try
+            DBInterface.execute(db, alter_sql)
+        catch
+        end
+    end
     DBInterface.execute(db, "CREATE INDEX IF NOT EXISTS idx_feedback_svc_ts ON feedback(service, created_at DESC);")
 
     DBInterface.execute(db, """
@@ -85,6 +104,33 @@ function open_store(path::AbstractString)::SQLiteStore
             model_path TEXT NOT NULL
         );
     """)
+
+    DBInterface.execute(db, """
+        CREATE TABLE IF NOT EXISTS cluster_nodes (
+            node_id TEXT PRIMARY KEY,
+            hostname TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'agent',
+            version TEXT NOT NULL DEFAULT '0.3.0',
+            last_seen REAL NOT NULL,
+            uptime_sec REAL NOT NULL DEFAULT 0.0,
+            status_json TEXT NOT NULL DEFAULT '{}'
+        );
+    """)
+
+    DBInterface.execute(db, """
+        CREATE TABLE IF NOT EXISTS cluster_policies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at REAL NOT NULL,
+            kind TEXT NOT NULL,
+            service TEXT NOT NULL,
+            ip TEXT NOT NULL,
+            origin_node TEXT NOT NULL,
+            score REAL NOT NULL,
+            reason TEXT NOT NULL,
+            expires_at REAL NOT NULL
+        );
+    """)
+    DBInterface.execute(db, "CREATE INDEX IF NOT EXISTS idx_cluster_policies_exp ON cluster_policies(expires_at DESC);")
 
     return SQLiteStore(db, String(path), ReentrantLock())
 end
@@ -112,15 +158,22 @@ function _json_to_fv(s::AbstractString)::Union{FeatureVector,Nothing}
     return ntuple(i -> arr[i], NUM_FEATURES)
 end
 
-function record_decision!(store::SQLiteStore, dec::Decision)::Int64
+function record_decision!(
+    store::SQLiteStore,
+    dec::Decision;
+    seq_json::AbstractString="",
+    node_id::AbstractString="",
+)::Int64
     fjson = _fv_to_json(dec.features)
     sup_val = isnan(dec.score_sup) ? missing : Float64(dec.score_sup)
+    seq_val = isnan(dec.score_seq) ? missing : Float64(dec.score_seq)
+    nid = !isempty(node_id) ? String(node_id) : (isempty(dec.node_id) ? "local" : dec.node_id)
     lock(store.lock) do
         DBInterface.execute(
             store.db,
             """
-            INSERT INTO decisions (service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features_json, member, country, asn, intel_feeds)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO decisions (service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features_json, member, country, asn, intel_feeds, score_seq, seq_json, node_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 String(dec.service),
@@ -137,6 +190,9 @@ function record_decision!(store::SQLiteStore, dec::Decision)::Int64
                 dec.country,
                 Int(dec.asn),
                 dec.intel_feeds,
+                seq_val,
+                String(seq_json),
+                nid,
             ),
         )
         res = DBInterface.execute(store.db, "SELECT last_insert_rowid() AS id")
@@ -156,16 +212,18 @@ function record_feedback!(
     source::AbstractString;
     decision_id::Union{Int64,Missing}=missing,
     now_ts::Float64=time(),
+    node_id::AbstractString="local",
+    seq_json::AbstractString="",
 )
     fjson = _fv_to_json(fv)
     lock(store.lock) do
         DBInterface.execute(
             store.db,
             """
-            INSERT INTO feedback (service, ip, decision_id, label, source, created_at, features_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO feedback (service, ip, decision_id, label, source, created_at, features_json, node_id, seq_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (String(service), String(ip), decision_id, label, String(source), now_ts, fjson),
+            (String(service), String(ip), decision_id, label, String(source), now_ts, fjson, String(node_id), String(seq_json)),
         )
     end
 end
@@ -177,8 +235,10 @@ function record_feedback_for_ip!(
     label::Int,
     source::AbstractString;
     fallback_fv::Union{FeatureVector,Nothing}=nothing,
+    fallback_seq_json::AbstractString="",
     max_decisions::Int=3,
     now_ts::Float64=time(),
+    node_id::AbstractString="local",
 )::Int
     inserted = 0
     svc_str = String(service)
@@ -186,23 +246,23 @@ function record_feedback_for_ip!(
         res = DBInterface.execute(
             store.db,
             """
-            SELECT id, features_json FROM decisions
+            SELECT id, features_json, seq_json FROM decisions
             WHERE service = ? AND ip = ?
             ORDER BY timestamp DESC
             LIMIT ?
             """,
             (svc_str, String(ip), max_decisions),
         )
-        rows = [(Int64(r[:id]), String(r[:features_json])) for r in res]
+        rows = [(Int64(r[:id]), String(r[:features_json]), ismissing(r[:seq_json]) ? "" : String(r[:seq_json])) for r in res]
         if !isempty(rows)
-            for (did, fjson) in rows
+            for (did, fjson, sjson) in rows
                 DBInterface.execute(
                     store.db,
                     """
-                    INSERT INTO feedback (service, ip, decision_id, label, source, created_at, features_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO feedback (service, ip, decision_id, label, source, created_at, features_json, node_id, seq_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (svc_str, String(ip), did, label, String(source), now_ts, fjson),
+                    (svc_str, String(ip), did, label, String(source), now_ts, fjson, String(node_id), isempty(sjson) ? String(fallback_seq_json) : sjson),
                 )
                 inserted += 1
             end
@@ -211,10 +271,10 @@ function record_feedback_for_ip!(
             DBInterface.execute(
                 store.db,
                 """
-                INSERT INTO feedback (service, ip, decision_id, label, source, created_at, features_json)
-                VALUES (?, ?, NULL, ?, ?, ?, ?)
+                INSERT INTO feedback (service, ip, decision_id, label, source, created_at, features_json, node_id, seq_json)
+                VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)
                 """,
-                (svc_str, String(ip), label, String(source), now_ts, fjson),
+                (svc_str, String(ip), label, String(source), now_ts, fjson, String(node_id), String(fallback_seq_json)),
             )
             inserted += 1
         end
@@ -336,37 +396,100 @@ function fetch_attack_canary(
     return out
 end
 
+function _json_to_seq(s::AbstractString)::Union{Matrix{Float32},Nothing}
+    isempty(s) && return nothing
+    parsed = try
+        JSON3.read(s)
+    catch
+        return nothing
+    end
+    T = length(parsed)
+    T < 2 && return nothing
+    mat = Matrix{Float32}(undef, SEQ_DIM, T)
+    @inbounds for t in 1:T
+        row = parsed[t]
+        length(row) == SEQ_DIM || return nothing
+        for d in 1:SEQ_DIM
+            mat[d, t] = Float32(row[d])
+        end
+    end
+    return mat
+end
+
+function fetch_feedback_sequences(
+    store::SQLiteStore,
+    service::Symbol;
+    max_age_days::Float64=90.0,
+    max_per_ip::Int=8,
+    now_ts::Float64=time(),
+)::Vector{Tuple{Matrix{Float32},Int,Bool,Float64}}
+    cutoff = now_ts - max_age_days * 86400.0
+    out = Tuple{Matrix{Float32},Int,Bool,Float64}[]
+    ip_lbl_counts = max_per_ip > 0 ? Dict{Tuple{String,Int},Int}() : nothing
+    lock(store.lock) do
+        res = DBInterface.execute(
+            store.db,
+            """
+            SELECT ip, label, source, created_at, seq_json
+            FROM feedback
+            WHERE service = ? AND created_at >= ? AND seq_json != ''
+            ORDER BY created_at DESC
+            """,
+            (String(service), cutoff),
+        )
+        for row in res
+            sjson = ismissing(row[:seq_json]) ? "" : String(row[:seq_json])
+            mat = _json_to_seq(sjson)
+            mat === nothing && continue
+            lbl = Int(row[:label])
+            if ip_lbl_counts !== nothing
+                key = (String(row[:ip]), lbl)
+                cnt = get(ip_lbl_counts, key, 0)
+                cnt >= max_per_ip && continue
+                ip_lbl_counts[key] = cnt + 1
+            end
+            src = String(row[:source])
+            is_admin_fp = (lbl == 0) && (src == "admin_unban" || src == "fail2ban_unban" || src == "crowdsec_unban")
+            age_days = max(0.0, (now_ts - Float64(row[:created_at])) / 86400.0)
+            push!(out, (mat, lbl, is_admin_fp, age_days))
+        end
+    end
+    return out
+end
+
 function fetch_recent_decisions(
     store::SQLiteStore;
     service::Union{Symbol,Nothing}=nothing,
+    node_id::Union{AbstractString,Nothing}=nothing,
+    action::Union{AbstractString,Nothing}=nothing,
     limit::Int=20,
 )::Vector{Dict{String,Any}}
     out = Dict{String,Any}[]
+    clauses = String[]
+    params = Any[]
+    if service !== nothing
+        push!(clauses, "service = ?")
+        push!(params, String(service))
+    end
+    if node_id !== nothing && !isempty(strip(node_id))
+        push!(clauses, "node_id = ?")
+        push!(params, strip(String(node_id)))
+    end
+    if action !== nothing && !isempty(strip(action))
+        push!(clauses, "action = ?")
+        push!(params, strip(String(action)))
+    end
+    where_sql = isempty(clauses) ? "" : ("WHERE " * join(clauses, " AND "))
+    push!(params, limit)
+    sql = """
+        SELECT id, service, ip, timestamp, score_if, score_sup, score_seq, score_final, threshold_used, action, reason, member, country, asn, intel_feeds, node_id
+        FROM decisions
+        $(where_sql)
+        ORDER BY timestamp DESC
+        LIMIT ?
+    """
     lock(store.lock) do
-        res = if service === nothing
-            DBInterface.execute(
-                store.db,
-                """
-                SELECT id, service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, member, country, asn, intel_feeds
-                FROM decisions
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (limit,),
-            )
-        else
-            DBInterface.execute(
-                store.db,
-                """
-                SELECT id, service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, member, country, asn, intel_feeds
-                FROM decisions
-                WHERE service = ?
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (String(service), limit),
-            )
-        end
+        res = DBInterface.execute(store.db, sql, Tuple(params))
         for row in res
             feeds_s = ismissing(row[:intel_feeds]) ? "" : String(row[:intel_feeds])
             push!(out, Dict{String,Any}(
@@ -376,6 +499,7 @@ function fetch_recent_decisions(
                 "timestamp" => Float64(row[:timestamp]),
                 "score_if" => Float64(row[:score_if]),
                 "score_sup" => ismissing(row[:score_sup]) ? nothing : Float64(row[:score_sup]),
+                "score_seq" => ismissing(row[:score_seq]) ? nothing : Float64(row[:score_seq]),
                 "score_final" => Float64(row[:score_final]),
                 "threshold_used" => Float64(row[:threshold_used]),
                 "action" => String(row[:action]),
@@ -384,6 +508,7 @@ function fetch_recent_decisions(
                 "country" => ismissing(row[:country]) ? "" : String(row[:country]),
                 "asn" => ismissing(row[:asn]) ? 0 : Int(row[:asn]),
                 "intel_feeds" => isempty(feeds_s) ? String[] : String.(split(feeds_s, ",")),
+                "node_id" => ismissing(row[:node_id]) ? "local" : String(row[:node_id]),
             ))
         end
     end
@@ -583,6 +708,241 @@ function services_with_decisions(store::SQLiteStore, ip::AbstractString)::Vector
         end
     end
     return out
+end
+
+# ---------------------------------------------------------------------------
+# Multi-Host Cluster & WebUI Observability Queries
+# ---------------------------------------------------------------------------
+
+function upsert_cluster_node!(
+    store::SQLiteStore,
+    node_id::AbstractString,
+    hostname::AbstractString,
+    role::AbstractString,
+    version::AbstractString,
+    uptime_sec::Float64,
+    status_json::AbstractString;
+    now_ts::Float64=time(),
+)
+    lock(store.lock) do
+        DBInterface.execute(
+            store.db,
+            """
+            INSERT INTO cluster_nodes (node_id, hostname, role, version, last_seen, uptime_sec, status_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(node_id) DO UPDATE SET
+                hostname = excluded.hostname,
+                role = excluded.role,
+                version = excluded.version,
+                last_seen = excluded.last_seen,
+                uptime_sec = excluded.uptime_sec,
+                status_json = excluded.status_json
+            """,
+            (String(node_id), String(hostname), String(role), String(version), now_ts, uptime_sec, String(status_json)),
+        )
+    end
+end
+
+function fetch_cluster_nodes(
+    store::SQLiteStore;
+    now_ts::Float64=time(),
+    stale_after_sec::Float64=30.0,
+)::Vector{Dict{String,Any}}
+    out = Dict{String,Any}[]
+    lock(store.lock) do
+        res = DBInterface.execute(
+            store.db,
+            "SELECT node_id, hostname, role, version, last_seen, uptime_sec, status_json FROM cluster_nodes ORDER BY last_seen DESC",
+        )
+        for row in res
+            ls = Float64(row[:last_seen])
+            age = max(0.0, now_ts - ls)
+            st_obj = try
+                JSON3.read(String(row[:status_json]), Dict{String,Any})
+            catch
+                Dict{String,Any}()
+            end
+            push!(out, Dict{String,Any}(
+                "node_id" => String(row[:node_id]),
+                "hostname" => String(row[:hostname]),
+                "role" => String(row[:role]),
+                "version" => String(row[:version]),
+                "last_seen" => ls,
+                "last_seen_ago_sec" => round(age; digits=1),
+                "status" => age <= stale_after_sec ? "online" : (age <= stale_after_sec * 4.0 ? "stale" : "offline"),
+                "uptime_sec" => round(Float64(row[:uptime_sec]); digits=1),
+                "summary" => st_obj,
+            ))
+        end
+    end
+    return out
+end
+
+function record_cluster_policy!(
+    store::SQLiteStore,
+    kind::AbstractString,
+    service::AbstractString,
+    ip::AbstractString,
+    origin_node::AbstractString,
+    score::Float64,
+    reason::AbstractString,
+    ttl_sec::Float64;
+    now_ts::Float64=time(),
+)::Int64
+    exp_ts = now_ts + max(ttl_sec, 10.0)
+    lock(store.lock) do
+        DBInterface.execute(
+            store.db,
+            """
+            INSERT INTO cluster_policies (created_at, kind, service, ip, origin_node, score, reason, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (now_ts, String(kind), String(service), String(ip), String(origin_node), score, String(reason), exp_ts),
+        )
+        res = DBInterface.execute(store.db, "SELECT last_insert_rowid() AS id")
+        for row in res
+            return Int64(row[:id])
+        end
+        return Int64(0)
+    end
+end
+
+function fetch_cluster_policies_since(
+    store::SQLiteStore,
+    cursor_id::Int64;
+    limit::Int=200,
+    now_ts::Float64=time(),
+)::Vector{Dict{String,Any}}
+    out = Dict{String,Any}[]
+    lock(store.lock) do
+        res = DBInterface.execute(
+            store.db,
+            """
+            SELECT id, created_at, kind, service, ip, origin_node, score, reason, expires_at
+            FROM cluster_policies
+            WHERE id > ? AND expires_at > ?
+            ORDER BY id ASC
+            LIMIT ?
+            """,
+            (cursor_id, now_ts, limit),
+        )
+        for row in res
+            push!(out, Dict{String,Any}(
+                "id" => Int64(row[:id]),
+                "created_at" => Float64(row[:created_at]),
+                "kind" => String(row[:kind]),
+                "service" => String(row[:service]),
+                "ip" => String(row[:ip]),
+                "origin_node" => String(row[:origin_node]),
+                "score" => Float64(row[:score]),
+                "reason" => String(row[:reason]),
+                "expires_at" => Float64(row[:expires_at]),
+            ))
+        end
+    end
+    return out
+end
+
+function count_distinct_ban_nodes(
+    store::SQLiteStore,
+    service::AbstractString,
+    ip::AbstractString,
+    since_ts::Float64,
+)::Int
+    lock(store.lock) do
+        res = DBInterface.execute(
+            store.db,
+            """
+            SELECT COUNT(DISTINCT node_id) AS cnt
+            FROM decisions
+            WHERE service = ? AND ip = ? AND action IN ('ban', 'dry_ban') AND timestamp >= ?
+            """,
+            (String(service), String(ip), since_ts),
+        )
+        for row in res
+            return Int(row[:cnt])
+        end
+        return 0
+    end
+end
+
+function fetch_decisions_timeseries(
+    store::SQLiteStore;
+    window_sec::Float64=3600.0,
+    bucket_sec::Float64=60.0,
+    service::Union{Symbol,Nothing}=nothing,
+    now_ts::Float64=time(),
+)::Vector{Dict{String,Any}}
+    bsec = max(10.0, bucket_sec)
+    cutoff = now_ts - max(60.0, window_sec)
+    counts = Dict{Int64,Dict{String,Int}}()
+    lock(store.lock) do
+        res = if service === nothing
+            DBInterface.execute(
+                store.db,
+                "SELECT timestamp, service, action FROM decisions WHERE timestamp >= ? ORDER BY timestamp ASC",
+                (cutoff,),
+            )
+        else
+            DBInterface.execute(
+                store.db,
+                "SELECT timestamp, service, action FROM decisions WHERE service = ? AND timestamp >= ? ORDER BY timestamp ASC",
+                (String(service), cutoff),
+            )
+        end
+        for row in res
+            bk = floor(Int64, Float64(row[:timestamp]) / bsec) * Int64(round(bsec))
+            entry = get!(counts, bk) do
+                Dict{String,Int}("total" => 0, "ban" => 0, "dry_ban" => 0, "circuit_break" => 0)
+            end
+            entry["total"] += 1
+            act = String(row[:action])
+            if haskey(entry, act)
+                entry[act] += 1
+            end
+        end
+    end
+    out = Dict{String,Any}[]
+    for bk in sort(collect(keys(counts)))
+        c = counts[bk]
+        push!(out, Dict{String,Any}(
+            "ts" => Float64(bk),
+            "total" => c["total"],
+            "ban" => c["ban"],
+            "dry_ban" => c["dry_ban"],
+            "circuit_break" => c["circuit_break"],
+        ))
+    end
+    return out
+end
+
+function fetch_observability_summary(
+    store::SQLiteStore;
+    window_sec::Float64=86400.0,
+    now_ts::Float64=time(),
+)::Dict{String,Any}
+    cutoff = now_ts - max(60.0, window_sec)
+    by_member = Dict{String,Int}()
+    by_country = Dict{String,Int}()
+    by_service = Dict{String,Int}()
+    lock(store.lock) do
+        for row in DBInterface.execute(store.db, "SELECT member, COUNT(*) AS cnt FROM decisions WHERE timestamp >= ? GROUP BY member", (cutoff,))
+            m = ismissing(row[:member]) ? "hybrid" : String(row[:member])
+            by_member[m] = Int(row[:cnt])
+        end
+        for row in DBInterface.execute(store.db, "SELECT country, COUNT(*) AS cnt FROM decisions WHERE timestamp >= ? AND country != '' GROUP BY country ORDER BY cnt DESC LIMIT 10", (cutoff,))
+            by_country[String(row[:country])] = Int(row[:cnt])
+        end
+        for row in DBInterface.execute(store.db, "SELECT service, COUNT(*) AS cnt FROM decisions WHERE timestamp >= ? GROUP BY service", (cutoff,))
+            by_service[String(row[:service])] = Int(row[:cnt])
+        end
+    end
+    return Dict{String,Any}(
+        "window_sec" => window_sec,
+        "by_member" => by_member,
+        "by_country" => by_country,
+        "by_service" => by_service,
+    )
 end
 
 end # module Storage

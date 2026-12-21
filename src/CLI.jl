@@ -9,7 +9,7 @@ const DEFAULT_SOCKET_FALLBACK = "/tmp/mlban.sock"
 
 function _usage_text()::String
     return """
-    Usage: mlban [--socket PATH] <command> [args] [--service http|ssh|smtp|ftp|all]
+    Usage: mlban [--socket PATH] <command> [args] [--service http|ssh|smtp|ftp|vpn|all]
 
     Commands:
       ping                              Check daemon liveness
@@ -17,12 +17,15 @@ function _usage_text()::String
       recent [N] [--service S]          List last N ban/dry_ban decisions (default 20)
       explain <IP> [--service S] [--json]
                                         Forensic breakdown of IP (GeoIP, Threat Intel, features, scores, history)
-      unban <IP> [--service S]          Unban IP + grant immunity + record FP feedback
+      unban <IP> [--service S] [--global]
+                                        Unban IP + grant immunity + record FP feedback
       notify-unban <IP> --service S     Internal hook invoked by fail2ban actionunban
-      ban <IP> --service S              Manually ban IP + record TP feedback
+      ban <IP> --service S [--global]   Manually ban IP + record TP feedback
       retrain [--service S] [--force]   Trigger hot-swap retraining (--force bypasses poison guard & resets anchor)
       intel-reload                      Reload GeoIP MMDB files and Threat Intel feeds
       alert-test                        Send a test alert to configured Telegram/Webhook channels
+      crowdsec-status [--service S]     Verify CrowdSec LAPI connectivity, JWT auth & per-service remediation
+      cluster-status                    Show multi-host cluster role, sync state, and connected nodes
       metrics [--raw]                   Dump Prometheus metrics via Unix socket (--raw prints plain exposition text)
     """
 end
@@ -40,6 +43,7 @@ function parse_cli_args(
     force = false
     raw_out = false
     json_out = false
+    global_flag = false
     positionals = String[]
 
     i = 1
@@ -69,6 +73,9 @@ function parse_cli_args(
         elseif tok == "--json"
             json_out = true
             i += 1
+        elseif tok == "--global"
+            global_flag = true
+            i += 1
         elseif tok == "-h" || tok == "--help"
             throw(ArgumentError("help"))
         elseif startswith(tok, "-")
@@ -90,14 +97,17 @@ function parse_cli_args(
     if json_out && cmd != "explain"
         throw(ArgumentError("'--json' is only supported with 'explain'"))
     end
+    if global_flag && !(cmd == "ban" || cmd == "unban")
+        throw(ArgumentError("'--global' is only supported with 'ban' or 'unban'"))
+    end
     payload = Dict{String,Any}("cmd" => cmd)
 
-    if cmd == "ping" || cmd == "intel-reload" || cmd == "alert-test"
+    if cmd == "ping" || cmd == "intel-reload" || cmd == "alert-test" || cmd == "cluster-status"
         return (sock_path, payload)
     elseif cmd == "metrics"
         raw_out && (payload["raw"] = true)
         return (sock_path, payload)
-    elseif cmd == "status"
+    elseif cmd == "status" || cmd == "crowdsec-status"
         payload["service"] = something(service, "all")
         return (sock_path, payload)
     elseif cmd == "retrain"
@@ -127,12 +137,14 @@ function parse_cli_args(
         length(positionals) >= 2 || throw(ArgumentError("'unban' requires an <IP> argument"))
         payload["ip"] = positionals[2]
         payload["service"] = something(service, "all")
+        global_flag && (payload["global"] = true)
         return (sock_path, payload)
     elseif cmd == "notify-unban" || cmd == "ban"
         length(positionals) >= 2 || throw(ArgumentError("'$cmd' requires an <IP> argument"))
-        (service === nothing || isempty(strip(service))) && throw(ArgumentError("'$cmd' requires --service <http|ssh|smtp|ftp>"))
+        (service === nothing || isempty(strip(service))) && throw(ArgumentError("'$cmd' requires --service <http|ssh|smtp|ftp|vpn>"))
         payload["ip"] = positionals[2]
         payload["service"] = service
+        global_flag && (payload["global"] = true)
         return (sock_path, payload)
     else
         throw(ArgumentError("Unknown command: $cmd"))
@@ -202,14 +214,20 @@ function format_explain_report(resp::AbstractDict)::String
         s = svcs[svc_name]
         println(io, "\n--- Service: $(uppercase(string(svc_name))) (engine=$(get(s, "engine_mode", "?"))) ---")
         act = get(s, "actuator", Dict{String,Any}())
-        println(io, "  Actuator    : jail=$(get(act, "jail_name", "?")) mode=$(get(act, "mode", "?")) whitelisted=$(get(act, "whitelisted", false)) banned=$(get(act, "currently_banned", false)) ($(get(act, "ban_remaining_sec", 0.0))s) immune=$(get(act, "immune", false)) ($(get(act, "immunity_remaining_sec", 0.0))s)")
+        amode = string(get(act, "mode", "?"))
+        cs_part = if amode in ("crowdsec", "both") || get(act, "crowdsec_tracked", false) == true
+            " cs_type=$(get(act, "crowdsec_decision_type", "ban")) cs_tracked=$(get(act, "crowdsec_tracked", false))"
+        else
+            ""
+        end
+        println(io, "  Actuator    : jail=$(get(act, "jail_name", "?")) mode=$(amode)$(cs_part) whitelisted=$(get(act, "whitelisted", false)) banned=$(get(act, "currently_banned", false)) ($(get(act, "ban_remaining_sec", 0.0))s) immune=$(get(act, "immune", false)) ($(get(act, "immunity_remaining_sec", 0.0))s)")
         win = get(s, "window", Dict{String,Any}())
         println(io, "  Window      : events=$(get(win, "events_in_window", 0))/$(get(win, "min_requests_to_score", 0)) last_seen_ago=$(something(get(win, "last_seen_ago_sec", nothing), "-"))s")
 
         live = get(s, "live_evaluation", nothing)
         if live isa AbstractDict
             sc = get(live, "scores", Dict{String,Any}())
-            println(io, "  Live Eval   : would=$(get(live, "would_action", "?")) member=$(get(live, "winning_member", "?")) final=$(get(sc, "final", "-")) (thr=$(get(sc, "threshold", "-"))) [if=$(get(sc, "if", "-")), sup=$(something(get(sc, "supervised", nothing), "-")), robust=$(get(sc, "robust", "-")), subnet=$(get(sc, "subnet", "-")), boost=$(get(sc, "intel_boost", 0.0))]")
+            println(io, "  Live Eval   : would=$(get(live, "would_action", "?")) member=$(get(live, "winning_member", "?")) final=$(get(sc, "final", "-")) (thr=$(get(sc, "threshold", "-"))) [if=$(get(sc, "if", "-")), sup=$(something(get(sc, "supervised", nothing), "-")), seq=$(something(get(sc, "sequence", nothing), "-")), robust=$(get(sc, "robust", "-")), subnet=$(get(sc, "subnet", "-")), boost=$(get(sc, "intel_boost", 0.0))]")
             topf = get(live, "top_features", Any[])
             if !isempty(topf)
                 println(io, "  Top Signals : ", join(string.(topf), ", "))

@@ -1,7 +1,7 @@
 name = "MLBan"
 uuid = "7a4e8c12-9b3d-4f6a-8c21-5e9f0a3b2d14"
 authors = ["MLBan Contributors"]
-version = "0.2.0"
+version = "0.3.0"
 
 [deps]
 DBInterface = "a10d1c49-ce27-4219-8d33-6db1a4562965"
@@ -10,6 +10,7 @@ Downloads = "f43a241f-c20a-4ad4-852c-f6b1247861c6"
 EvoTrees = "f6006082-12f8-11e9-0c9c-0d5d367ab1e5"
 FileWatching = "7b1f6079-737a-58dc-b8bc-7a2ca5c1b5ee"
 JSON3 = "0f8b85d8-7281-11e9-16c2-39a750bddbf1"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Logging = "56ddb016-857b-54e1-b83d-db4d58db5568"
 Mmap = "a63ad114-7e13-5084-954f-fe012c677804"
 PrecompileTools = "aea7be01-6a6a-4083-8856-8a6e6704d82a"

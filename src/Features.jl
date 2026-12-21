@@ -1,11 +1,11 @@
 module Features
 
-using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent, FeatureVector, RobustSignals,
-               NUM_FEATURES, ZERO_ROBUST
+using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, VPNEvent, ServiceEvent, FeatureVector, RobustSignals,
+               NUM_FEATURES, SEQ_DIM, ZERO_ROBUST
 using ..Config: WindowsConfig
 
 export SlidingWindowStore, GlobalTrafficBaseline, ingest!, extract_features, extract_all,
-       evict_stale!, is_flash_crowd, active_ip_count, event_is_bad, event_target_hash
+       extract_event_sequence!, evict_stale!, is_flash_crowd, active_ip_count, event_is_bad, event_target_hash
 
 # SSH compact event codes
 const SSH_CODE_ACCEPTED   = Int16(1)
@@ -31,6 +31,15 @@ const FTP_CODE_INVALID_U  = Int16(3)
 const FTP_CODE_PREAUTH    = Int16(4)
 const FTP_CODE_PROTO_ABUSE = Int16(5)
 const FTP_CODE_TIMEOUT    = Int16(6)
+
+# VPN compact event codes (OpenVPN + WireGuard)
+const VPN_CODE_SESSION_OK   = Int16(1)
+const VPN_CODE_AUTH_FAIL    = Int16(2)
+const VPN_CODE_HS_FAIL      = Int16(3)
+const VPN_CODE_MAC_TLS_FAIL = Int16(4)
+const VPN_CODE_PREAUTH_DROP = Int16(5)
+const VPN_CODE_PROTO_ANOM   = Int16(6)
+const VPN_CODE_TIMEOUT      = Int16(7)
 
 """
 Concrete `isbits` event record shared across HTTP, SSH, and SMTP ring buffers
@@ -238,6 +247,35 @@ end
     return (entry.ip, ev, c == FTP_CODE_LOGIN_OK)
 end
 
+@inline function _vpn_kind_code(k::Symbol)::Int16
+    k === :session_ok && return VPN_CODE_SESSION_OK
+    k === :auth_fail && return VPN_CODE_AUTH_FAIL
+    k === :handshake_fail && return VPN_CODE_HS_FAIL
+    k === :mac_tls_fail && return VPN_CODE_MAC_TLS_FAIL
+    k === :preauth_drop && return VPN_CODE_PREAUTH_DROP
+    k === :proto_anomaly && return VPN_CODE_PROTO_ANOM
+    k === :handshake_timeout && return VPN_CODE_TIMEOUT
+    return VPN_CODE_HS_FAIL
+end
+
+@inline function _to_compact(entry::VPNEvent)::Tuple{String,CompactEvent,Bool}
+    c = _vpn_kind_code(entry.kind)
+    eng_id = entry.engine === :wireguard ? UInt64(2) : UInt64(1)
+    sec_h = entry.src_port > 0 ? UInt64(entry.src_port) : eng_id
+    ev = CompactEvent(
+        entry.timestamp,
+        entry.peer_hash,
+        sec_h,
+        entry.src_port,
+        Int64(0),
+        0.0f0,
+        c,
+        entry.engine === :wireguard,
+        entry.has_peer,
+    )
+    return (entry.ip, ev, c == VPN_CODE_SESSION_OK)
+end
+
 @inline function event_is_bad(entry::LogEntry)::Bool
     return entry.status >= 400 || entry.request_time_ms >= 5000.0f0
 end
@@ -254,10 +292,15 @@ end
     return entry.kind !== :login_ok
 end
 
+@inline function event_is_bad(entry::VPNEvent)::Bool
+    return entry.kind !== :session_ok
+end
+
 @inline event_target_hash(entry::LogEntry)::UInt64 = hash(entry.path)
 @inline event_target_hash(entry::SSHEvent)::UInt64 = entry.user_hash
 @inline event_target_hash(entry::SMTPEvent)::UInt64 = entry.account_hash
 @inline event_target_hash(entry::FTPEvent)::UInt64 = entry.user_hash
+@inline event_target_hash(entry::VPNEvent)::UInt64 = entry.peer_hash
 
 """
 Ingest a parsed `ServiceEvent` (`LogEntry`, `SSHEvent`, or `SMTPEvent`).
@@ -905,6 +948,261 @@ function _extract_ftp_features_all(store::SlidingWindowStore, w::IPWindow, now_t
     return (fv, rs)
 end
 
+function _extract_vpn_features_all(store::SlidingWindowStore, w::IPWindow, now_ts::Float64)::Tuple{Union{FeatureVector,Nothing},RobustSignals}
+    short_cut = now_ts - store.cfg.short_window_sec
+    med_cut = now_ts - store.cfg.medium_window_sec
+    long_cut = now_ts - store.cfg.long_window_sec
+
+    n_short = 0
+    n_med = 0
+    n_sess_ok = 0
+    n_auth_fail = 0
+    n_hs_fail = 0
+    n_mac_tls = 0
+    n_preauth = 0
+    n_proto = 0
+    n_timeout = 0
+    n_bad_peer_events = 0
+
+    n_long = 0
+    n_ok_long = 0
+    n_fails_long = 0
+    n_mac_auth_long = 0
+    failed_peers_long = Set{UInt64}()
+    sec_long = Set{UInt64}()
+    sub_tot = Dict{Int64,Int}()
+    sub_bad = Dict{Int64,Int}()
+
+    failed_peers = Dict{UInt64,Int}()
+    sec_set = Set{UInt64}()
+    ts_list = Float64[]
+    sizehint!(ts_list, min(w.count, 128))
+
+    cap = length(w.events)
+    start_idx = w.count < cap ? 1 : w.head
+    for k in 0:(w.count - 1)
+        idx = mod1(start_idx + k, cap)
+        ev = w.events[idx]
+        ev.timestamp < long_cut && continue
+
+        n_long += 1
+        c = ev.code
+        is_bad = (c != VPN_CODE_SESSION_OK)
+        if !is_bad
+            n_ok_long += 1
+        else
+            n_fails_long += 1
+            (c == VPN_CODE_AUTH_FAIL || c == VPN_CODE_MAC_TLS_FAIL || c == VPN_CODE_PROTO_ANOM) && (n_mac_auth_long += 1)
+            ev.flag_b && push!(failed_peers_long, ev.primary_hash)
+        end
+        ev.secondary_hash != 0 && push!(sec_long, ev.secondary_hash)
+        bk = floor(Int64, ev.timestamp / 30.0)
+        sub_tot[bk] = get(sub_tot, bk, 0) + 1
+        is_bad && (sub_bad[bk] = get(sub_bad, bk, 0) + 1)
+
+        ev.timestamp < med_cut && continue
+        n_med += 1
+        ev.timestamp >= short_cut && (n_short += 1)
+
+        if c == VPN_CODE_SESSION_OK
+            n_sess_ok += 1
+        else
+            c == VPN_CODE_AUTH_FAIL    && (n_auth_fail += 1)
+            c == VPN_CODE_HS_FAIL      && (n_hs_fail += 1)
+            c == VPN_CODE_MAC_TLS_FAIL && (n_mac_tls += 1)
+            c == VPN_CODE_PREAUTH_DROP && (n_preauth += 1)
+            c == VPN_CODE_PROTO_ANOM   && (n_proto += 1)
+            c == VPN_CODE_TIMEOUT      && (n_timeout += 1)
+            if ev.flag_b
+                n_bad_peer_events += 1
+                failed_peers[ev.primary_hash] = get(failed_peers, ev.primary_hash, 0) + 1
+            end
+        end
+        ev.secondary_hash != 0 && push!(sec_set, ev.secondary_hash)
+        push!(ts_list, ev.timestamp)
+    end
+
+    n_long < 2 && return (nothing, ZERO_ROBUST)
+
+    worst_sub = 0.0f0
+    for (bk, tot) in sub_tot
+        tot >= 2 || continue
+        r = Float32(get(sub_bad, bk, 0) / tot)
+        r > worst_sub && (worst_sub = r)
+    end
+    long_mins = max(store.cfg.long_window_sec / 60.0, 1.0)
+    rs::RobustSignals = (
+        Float32(n_fails_long),
+        Float32(length(failed_peers_long)),
+        Float32(n_mac_auth_long),
+        worst_sub,
+        Float32(n_fails_long / long_mins),
+        Float32(n_ok_long),
+        Float32((n_fails_long + 1.0) / (n_long + 4.0)),
+        Float32(length(sec_long)),
+    )
+
+    if n_med < 2
+        fv_slow = (
+            0.0f0, Float32(n_long / max(store.cfg.long_window_sec, 1.0)), 1.0f0, 0.0f0,
+            Float32(n_fails_long / n_long), Float32(n_mac_auth_long / n_long),
+            length(failed_peers_long) >= 2 ? Float32(length(failed_peers_long) / n_long) : 0.0f0,
+            0.0f0, 0.0f0, 0.0f0, 0.0f0,
+            (n_ok_long == 0 && n_fails_long >= 2) ? 1.0f0 : 0.0f0,
+            Float32(store.cfg.medium_window_sec * 1000.0), 0.5f0, 0.0f0, Float32(log1p(length(sec_long))),
+        )
+        return (fv_slow, rs)
+    end
+
+    inv_n = 1.0 / n_med
+
+    rate_short = Float32(n_short / max(store.cfg.short_window_sec, 1.0))
+    rate_med = Float32(n_med / max(store.cfg.medium_window_sec, 1.0))
+    burst_ratio = Float32(rate_short / max(rate_med, 0.002f0))
+    global_rate = max(store.global_baseline.recent_rate, store.global_baseline.ewma_rate, 0.02)
+    ip_vs_global = Float32(rate_short / global_rate)
+
+    n_suspicious = n_med - n_sess_ok
+    total_hs_fails = n_hs_fail + n_mac_tls + n_timeout
+    uniq_p_ratio = length(failed_peers) >= 2 ? Float32(length(failed_peers) / n_med) : 0.0f0
+    p_entropy = _shannon_entropy(failed_peers, n_bad_peer_events)
+    zero_tunnel = (n_sess_ok == 0 && n_suspicious >= 2) ? 1.0f0 : 0.0f0
+    iat_mean, iat_cv = _compute_iat_stats!(ts_list)
+
+    fv = (
+        rate_short,
+        rate_med,
+        burst_ratio,
+        ip_vs_global,
+        Float32(total_hs_fails * inv_n),
+        Float32(n_auth_fail * inv_n),
+        uniq_p_ratio,
+        p_entropy,
+        Float32(n_mac_tls * inv_n),
+        Float32(n_preauth * inv_n),
+        Float32(n_proto * inv_n),
+        zero_tunnel,
+        iat_mean,
+        iat_cv,
+        Float32(n_timeout * inv_n),
+        Float32(log1p(length(sec_set))),
+    )
+    return (fv, rs)
+end
+
+"""
+Encode the most recent `<= seq_len` ordered `CompactEvent`s for `ip` into preallocated
+`buf::Matrix{Float32}` of shape `(SEQ_DIM, >= seq_len)` with zero heap allocations.
+Returns the valid sequence length `T` written into columns `1:T`.
+"""
+function extract_event_sequence!(
+    buf::Matrix{Float32},
+    store::SlidingWindowStore,
+    ip::AbstractString,
+    now_ts::Float64,
+    seq_len::Int,
+)::Int
+    w = get(store.windows, ip, nothing)
+    w === nothing && return 0
+    w.count < 2 && return 0
+    max_t = min(seq_len, size(buf, 2), w.count)
+    max_t <= 0 && return 0
+
+    cap = length(w.events)
+    svc = store.service
+    long_cut = now_ts - store.cfg.long_window_sec
+
+    # Locate earliest ring index within the last `max_t` entries
+    start_offset = w.count - max_t
+    ring_base = w.count < cap ? 1 : w.head
+
+    t_out = 0
+    prev_ts = 0.0
+    prev_primary = UInt64(0)
+    prev_sec = UInt64(0)
+
+    @inbounds for k in start_offset:(w.count - 1)
+        idx = mod1(ring_base + k, cap)
+        ev = w.events[idx]
+        ev.timestamp < long_cut && continue
+
+        t_out += 1
+        dt_ms = t_out == 1 ? 0.0f0 : Float32(max(0.0, (ev.timestamp - prev_ts) * 1000.0))
+        c1_dt = Float32(log1p(dt_ms) / 10.0)
+
+        c = ev.code
+        is_bad = 0.0f0
+        is_auth_4xx = 0.0f0
+        is_proto_5xx = 0.0f0
+        is_preauth = 0.0f0
+        is_timeout = 0.0f0
+        aux_sig = 0.0f0
+
+        if svc === :http
+            if c >= 400 || ev.duration_ms >= 5000.0f0
+                is_bad = 1.0f0
+            end
+            if 400 <= c < 500
+                is_auth_4xx = 1.0f0
+            elseif c >= 500
+                is_proto_5xx = 1.0f0
+            end
+            if !ev.flag_b
+                is_preauth = 1.0f0
+            end
+            if c == 408 || c == 499 || ev.duration_ms >= 5000.0f0
+                is_timeout = 1.0f0
+            end
+            aux_sig = Float32(min(log1p(max(ev.aux_int, Int32(0))) / 8.0, 1.0))
+        elseif svc === :ssh
+            is_bad = c != SSH_CODE_ACCEPTED ? 1.0f0 : 0.0f0
+            is_auth_4xx = (c == SSH_CODE_AUTH_FAIL || c == SSH_CODE_INVALID_U || c == SSH_CODE_MAX_TRIES) ? 1.0f0 : 0.0f0
+            is_proto_5xx = (c == SSH_CODE_INVALID_U || c == SSH_CODE_MAX_TRIES) ? 1.0f0 : 0.0f0
+            is_preauth = c == SSH_CODE_PREAUTH ? 1.0f0 : 0.0f0
+            is_timeout = c == SSH_CODE_BANNER_TO ? 1.0f0 : 0.0f0
+            aux_sig = (t_out > 1 && ev.secondary_hash != 0 && ev.secondary_hash != prev_sec) ? 1.0f0 : 0.0f0
+        elseif svc === :smtp
+            is_bad = c != SMTP_CODE_AUTH_OK ? 1.0f0 : 0.0f0
+            is_auth_4xx = (c == SMTP_CODE_SASL_FAIL || c == SMTP_CODE_TEMP_4XX) ? 1.0f0 : 0.0f0
+            is_proto_5xx = (c == SMTP_CODE_RCPT_5XX || c == SMTP_CODE_PROTO_ERR) ? 1.0f0 : 0.0f0
+            is_preauth = c == SMTP_CODE_PREAUTH ? 1.0f0 : 0.0f0
+            is_timeout = c == SMTP_CODE_TIMEOUT ? 1.0f0 : 0.0f0
+            aux_sig = (t_out > 1 && ev.secondary_hash != prev_sec) ? 1.0f0 : 0.0f0
+        elseif svc === :ftp
+            is_bad = c != FTP_CODE_LOGIN_OK ? 1.0f0 : 0.0f0
+            is_auth_4xx = (c == FTP_CODE_AUTH_FAIL || c == FTP_CODE_INVALID_U) ? 1.0f0 : 0.0f0
+            is_proto_5xx = c == FTP_CODE_PROTO_ABUSE ? 1.0f0 : 0.0f0
+            is_preauth = c == FTP_CODE_PREAUTH ? 1.0f0 : 0.0f0
+            is_timeout = c == FTP_CODE_TIMEOUT ? 1.0f0 : 0.0f0
+            aux_sig = (t_out > 1 && ev.secondary_hash != 0 && ev.secondary_hash != prev_sec) ? 1.0f0 : 0.0f0
+        else # :vpn
+            is_bad = c != VPN_CODE_SESSION_OK ? 1.0f0 : 0.0f0
+            is_auth_4xx = (c == VPN_CODE_AUTH_FAIL || c == VPN_CODE_HS_FAIL) ? 1.0f0 : 0.0f0
+            is_proto_5xx = (c == VPN_CODE_MAC_TLS_FAIL || c == VPN_CODE_PROTO_ANOM) ? 1.0f0 : 0.0f0
+            is_preauth = c == VPN_CODE_PREAUTH_DROP ? 1.0f0 : 0.0f0
+            is_timeout = c == VPN_CODE_TIMEOUT ? 1.0f0 : 0.0f0
+            aux_sig = (t_out > 1 && ev.secondary_hash != 0 && ev.secondary_hash != prev_sec) ? 1.0f0 : 0.0f0
+        end
+
+        new_target = (t_out > 1 && ev.primary_hash != 0 && ev.primary_hash != prev_primary) ? 1.0f0 : 0.0f0
+
+        buf[1, t_out] = c1_dt
+        buf[2, t_out] = is_bad
+        buf[3, t_out] = is_auth_4xx
+        buf[4, t_out] = is_proto_5xx
+        buf[5, t_out] = is_preauth
+        buf[6, t_out] = is_timeout
+        buf[7, t_out] = new_target
+        buf[8, t_out] = aux_sig
+
+        prev_ts = ev.timestamp
+        prev_primary = ev.primary_hash
+        prev_sec = ev.secondary_hash
+    end
+
+    return t_out
+end
+
 """
 Compute both the 16-d `FeatureVector` and 8-d `RobustSignals` in a single pass.
 """
@@ -918,6 +1216,8 @@ function extract_all(store::SlidingWindowStore, ip::AbstractString, now_ts::Floa
         return _extract_smtp_features_all(store, w, now_ts)
     elseif store.service === :ftp
         return _extract_ftp_features_all(store, w, now_ts)
+    elseif store.service === :vpn
+        return _extract_vpn_features_all(store, w, now_ts)
     else
         return _extract_http_features_all(store, w, now_ts)
     end

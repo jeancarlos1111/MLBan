@@ -1,4 +1,4 @@
-# MLBan Multi-Service Configuration (HTTP + SSH + SMTP + FTP)
+# MLBan Multi-Service Configuration (HTTP + SSH + SMTP + FTP + VPN)
 
 [daemon]
 socket_path = "/tmp/mlban.sock"
@@ -16,16 +16,32 @@ collect_gc = true                 # GCCollector (Julia GC stats)
 
 # Shared defaults inherited by every enabled service unless overridden below
 [defaults.actuator]
-mode = "dry-run"                  # "dry-run" or "fail2ban"
+mode = "dry-run"                  # "dry-run" | "fail2ban" | "crowdsec" | "both"
 max_bans_per_minute = 30
 circuit_breaker_override_score = 0.98
 ban_cooldown_sec = 300.0
-fail2ban_bantime_sec = 3600.0     # Must match fail2ban jail `bantime`
+fail2ban_bantime_sec = 3600.0     # Match fail2ban jail `bantime` / default CrowdSec decision duration
 unban_immunity_sec = 3600.0
 whitelist = [
     "127.0.0.1/8",
     "::1/128",
 ]
+
+# Native CrowdSec Local API (LAPI) settings (inherited by services with mode = "crowdsec" or "both")
+# If lapi_url / machine_id / password are empty, MLBan auto-reads MLBAN_CROWDSEC_* env vars
+# or /etc/crowdsec/local_api_credentials.yaml (zero manual credential duplication on Debian).
+[crowdsec]
+lapi_url = ""                     # Default: auto from YAML or "http://127.0.0.1:8080"
+machine_id = ""                   # Or set MLBAN_CROWDSEC_MACHINE_ID
+password = ""                     # Or set MLBAN_CROWDSEC_PASSWORD
+credentials_path = "/etc/crowdsec/local_api_credentials.yaml"
+decision_type = "ban"             # "ban" | "captcha" (Cloudflare Turnstile / Managed Challenge)
+captcha_escalate_score = 0.0      # e.g. 0.97 to escalate extreme scores from "captcha" to hard "ban"
+bantime_sec = 0.0                 # 0.0 inherits `fail2ban_bantime_sec` (or set e.g. 14400.0 for 4h CDN ban)
+scenario_prefix = "mlban"         # Publishes scenarios as "mlban/http", "mlban/ssh", etc.
+origin = "mlban"
+timeout_sec = 5.0
+sync_external_unbans = true       # Detect external `cscli decisions delete` as False Positive feedback
 
 [defaults.ml]
 if_n_trees = 128
@@ -58,6 +74,13 @@ ban_jitter_sec = 0.35             # Anti-oracle async ban delay (seconds)
 max_subnets = 65536
 subnet_ban_cidr = false           # Set true to escalate severe /24 or /48 botnets to CIDR ban
 subnet_ban_cidr_min_bad_ips = 12
+# Sequential deep model (pure-Julia GRU / LSTM over CompactEvent ring buffer)
+seq_enabled = true
+seq_arch = "gru"                  # "gru" | "lstm"
+seq_len = 24
+seq_hidden_dim = 16
+seq_threshold = 0.92
+seq_min_samples = 24
 
 # ---------------------------------------------------------------------------
 # 1. HTTP / HTTPS Service (Nginx, Apache Combined, Caddy JSON)
@@ -88,6 +111,11 @@ flash_crowd_threshold_boost = 0.05
 
 [services.http.actuator]
 jail_name = "mlban-http"
+
+# Optional per-service CrowdSec / Cloudflare override for HTTP L7 (Turnstile challenge + hard ban escalation):
+# [services.http.crowdsec]
+# decision_type = "captcha"
+# captcha_escalate_score = 0.97
 
 # ---------------------------------------------------------------------------
 # 2. SSH Service (OpenSSH via /var/log/auth.log, /var/log/secure or journald)
@@ -177,6 +205,67 @@ warmup_samples = 100
 [services.ftp.actuator]
 jail_name = "mlban-ftp"
 max_bans_per_minute = 20
+
+# ---------------------------------------------------------------------------
+# 5. VPN Service (OpenVPN native/syslog + WireGuard kernel journalctl -k)
+# ---------------------------------------------------------------------------
+[services.vpn]
+enabled = false
+paths = ["/var/log/openvpn/openvpn.log"]
+journal_units = []                # e.g. ["openvpn-server@server.service"]
+journal_kernel = false            # Set true to stream WireGuard kernel logs (`journalctl -kf`)
+format = "syslog_vpn"             # "syslog_vpn" | "openvpn" | "wireguard"
+poll_interval_ms = 100
+start_at_end = true
+
+[services.vpn.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 1.0
+max_events_per_ip = 256
+
+[services.vpn.ml]
+ban_threshold = 0.90
+min_requests_to_score = 5
+min_feedback_for_supervised = 40
+warmup_samples = 100
+
+[services.vpn.actuator]
+jail_name = "mlban-vpn"
+max_bans_per_minute = 20
+
+# ---------------------------------------------------------------------------
+# Multi-Host Cluster (Edge ML Agent + Central Collector)
+# ---------------------------------------------------------------------------
+[cluster]
+enabled = false
+role = "standalone"               # "standalone" | "agent" | "collector"
+node_id = ""                      # Defaults to hostname
+collector_url = ""                # Agent target, e.g. "http://10.0.0.10:9181"
+bind_host = "127.0.0.1"           # Collector bind host
+bind_port = 9181                  # Collector bind port (or match webui.port to share listener)
+shared_secret = ""                # Or set MLBAN_CLUSTER_SECRET env var (HMAC-SHA256)
+sync_interval_sec = 5.0
+timeout_sec = 5.0
+global_ban_propagation = true
+global_ban_min_nodes = 1
+global_ban_min_score = 0.94
+global_ban_ttl_sec = 3600.0
+global_ban_window_sec = 600.0
+feedback_sync_enabled = true
+
+# ---------------------------------------------------------------------------
+# Embedded Web UI (Observability SPA — Read-Only by Default)
+# ---------------------------------------------------------------------------
+[webui]
+enabled = false
+host = "127.0.0.1"
+port = 9180
+read_token = ""                   # Optional Bearer token for read endpoints (or MLBAN_WEBUI_READ_TOKEN)
+allow_actions = false             # Keep false for read-only; true requires admin_token
+admin_token = ""                  # Or set MLBAN_WEBUI_ADMIN_TOKEN env var
 
 # ---------------------------------------------------------------------------
 # GeoIP (Pure-Julia .mmdb reader: MaxMind GeoLite2 / DB-IP Lite)

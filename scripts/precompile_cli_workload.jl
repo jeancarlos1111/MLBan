@@ -42,6 +42,7 @@ try
         ["--socket", sock_path, "retrain", "--service", "all"],
         ["--socket", sock_path, "intel-reload"],
         ["--socket", sock_path, "alert-test"],
+        ["--socket", sock_path, "crowdsec-status"],
     )
         CLI.run_cli(args; io=devnull, err_io=devnull)
     end

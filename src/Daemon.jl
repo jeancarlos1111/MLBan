@@ -1,35 +1,43 @@
 module Daemon
 
 using Logging
-using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, ServiceEvent, FeatureVector, Decision,
-               NUM_FEATURES, ZERO_ROBUST, ZERO_SUBNET, IPIntelContext, EMPTY_INTEL
+using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, VPNEvent, ServiceEvent, FeatureVector, Decision,
+               NUM_FEATURES, SEQ_DIM, ZERO_ROBUST, ZERO_SUBNET, IPIntelContext, EMPTY_INTEL
 using ..GeoIP: GeoIPResolver, lookup_geoip, reload_geoip!
 using ..ThreatIntel: ThreatIntelStore, load_intel_feeds!, evaluate_intel, feed_entry_counts
 using ..Alerts: AlertManager, AlertEvent, start_alerts!, stop_alerts!, enqueue_alert!, send_test_alert!
+using ..CrowdSec: check_lapi_status!, resolve_crowdsec_credentials
 using ..Config: MLBanConfig, ServiceConfig, enabled_services
 using ..Tailer: LogTailer, tail_loop!, JournalTailer, journal_loop!, stop_journal_tailer!
 using ..Parser: parse_service_line
-using ..Features: SlidingWindowStore, ingest!, extract_features, extract_all, evict_stale!,
-                  is_flash_crowd, active_ip_count, event_is_bad, event_target_hash
+using ..Features: SlidingWindowStore, ingest!, extract_features, extract_all, extract_event_sequence!,
+                  evict_stale!, is_flash_crowd, active_ip_count, event_is_bad, event_target_hash
 using ..SubnetAggregator: SubnetTracker, observe_subnet!, subnet_signals, evict_subnets!,
                           tracked_subnet_count, subnet_cidr_for
 using ..SubnetDetector: should_ban_subnet_cidr
+using ..SequenceModel: encode_seq_json
 using ..HybridEngine: HybridDetector, evaluate_ip!, inspect_ip, retrain_hybrid!, save_engine, load_engine!,
                       engine_mode, purge_ip!, normal_buffer_stats
 using ..Storage: SQLiteStore, open_store, close_store!, record_decision!, record_feedback_for_ip!,
-                 fetch_feedback_rows, fetch_attack_canary, fetch_recent_decisions, fetch_ip_history,
-                 record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions
+                 fetch_feedback_rows, fetch_feedback_sequences, fetch_attack_canary, fetch_recent_decisions,
+                 fetch_ip_history, record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions,
+                 fetch_cluster_nodes, fetch_decisions_timeseries, fetch_observability_summary
 using ..Actuator: BanActuator, execute_ban!, execute_unban!, active_ban_count, is_currently_banned,
                   consume_pending_unban!, clear_active_ban!, is_ban_expired, canonicalize_ip,
-                  ip_actuator_state
+                  ip_actuator_state, reconcile_crowdsec_unbans!
 using ..ControlSocket: ControlServer, start_control_server!, stop_control_server!
 using ..Metrics: MetricsCollector, ServiceMetricsHandles, register_service_metrics!, inc_metric!,
                  record_eval_metric!, record_member_ban!, record_retrain_metric!, record_unban_metric!,
-                 record_intel_hit!, record_alert_metric!, update_intel_entries!,
-                 update_system_gauges!, update_service_gauges!, render_metrics, write_textfile_atomic,
-                 start_metrics_server!, stop_metrics_server!
+                 record_backend_metric!, record_intel_hit!, record_alert_metric!, record_cluster_metric!,
+                 update_intel_entries!, update_system_gauges!, update_service_gauges!, render_metrics,
+                 write_textfile_atomic, start_metrics_server!, stop_metrics_server!
+using ..Cluster: ClusterManager, start_cluster!, stop_cluster!, enqueue_cluster_decision!,
+                 enqueue_cluster_feedback!, publish_global_policy!, sync_agent_once!,
+                 handle_cluster_http_request!, cluster_status_dict
+using ..WebUI: WebUIServer, start_webui_server!, stop_webui_server!
 
-export ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_line!, handle_control_command!
+export ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_line!,
+       handle_control_command!, sync_crowdsec_unbans!
 
 mutable struct ServicePipeline
     name::Symbol
@@ -41,6 +49,7 @@ mutable struct ServicePipeline
     engine::HybridDetector
     actuator::BanActuator
     metrics::ServiceMetricsHandles
+    seq_buf::Matrix{Float32}
     lines_processed::Int
     ignored_lines::Int
     parse_errors::Int
@@ -52,23 +61,29 @@ function ServicePipeline(
     model_dir::AbstractString,
     metrics_handles::ServiceMetricsHandles;
     cmd_runner::Union{Function,Nothing}=nothing,
+    crowdsec_http_request::Union{Function,Nothing}=nothing,
 )
     ftailers = [LogTailer(p; poll_interval_ms=sc.poll_interval_ms, start_at_end=sc.start_at_end) for p in sc.paths]
-    jtailer = if !isempty(sc.journal_units) || !isempty(sc.journal_cmd)
-        JournalTailer(sc.journal_units; custom_cmd=sc.journal_cmd, start_at_end=sc.start_at_end)
+    jtailer = if !isempty(sc.journal_units) || !isempty(sc.journal_cmd) || sc.journal_kernel
+        JournalTailer(sc.journal_units; custom_cmd=sc.journal_cmd, kernel=sc.journal_kernel, start_at_end=sc.start_at_end)
     else
         nothing
     end
     windows = SlidingWindowStore(sc.windows; service=sc.name)
     subnets = SubnetTracker(sc.windows.long_window_sec; max_subnets=sc.ensemble.max_subnets)
     engine = HybridDetector(sc.ml; service=sc.name, ensemble=sc.ensemble)
-    actuator = cmd_runner === nothing ? BanActuator(sc.actuator) : BanActuator(sc.actuator; cmd_runner=cmd_runner)
+    actuator = if cmd_runner === nothing
+        BanActuator(sc.actuator; crowdsec_http_request=crowdsec_http_request)
+    else
+        BanActuator(sc.actuator; cmd_runner=cmd_runner, crowdsec_http_request=crowdsec_http_request)
+    end
 
     mpath = joinpath(model_dir, "hybrid_$(sc.name).jls")
     if load_engine!(engine, mpath)
         @info "Loaded persisted MLBan model" service=sc.name path=mpath mode=engine_mode(engine)
     end
-    return ServicePipeline(sc.name, sc, ftailers, jtailer, windows, subnets, engine, actuator, metrics_handles, 0, 0, 0, ReentrantLock())
+    seq_buf = zeros(Float32, SEQ_DIM, sc.ensemble.seq_len)
+    return ServicePipeline(sc.name, sc, ftailers, jtailer, windows, subnets, engine, actuator, metrics_handles, seq_buf, 0, 0, 0, ReentrantLock())
 end
 
 mutable struct MLBanDaemon
@@ -81,6 +96,8 @@ mutable struct MLBanDaemon
     geoip::GeoIPResolver
     intel::ThreatIntelStore
     alerts::AlertManager
+    cluster::ClusterManager
+    webui::WebUIServer
     running::Ref{Bool}
     tasks::Vector{Task}
     started_at::Float64
@@ -89,15 +106,23 @@ end
 function MLBanDaemon(
     cfg::MLBanConfig;
     cmd_runner::Union{Function,Nothing}=nothing,
+    crowdsec_http_request::Union{Function,Nothing}=nothing,
     alert_http_post::Union{Function,Nothing}=nothing,
     intel_downloader::Union{Function,Nothing}=nothing,
+    cluster_http_post::Union{Function,Nothing}=nothing,
 )
     svcs = enabled_services(cfg)
     metrics = MetricsCollector(cfg.metrics)
     pipelines = Dict{Symbol,ServicePipeline}()
     for svc in svcs
         h = register_service_metrics!(metrics, svc)
-        pipelines[svc] = ServicePipeline(cfg.services[svc], cfg.daemon.model_dir, h; cmd_runner=cmd_runner)
+        pipelines[svc] = ServicePipeline(
+            cfg.services[svc],
+            cfg.daemon.model_dir,
+            h;
+            cmd_runner=cmd_runner,
+            crowdsec_http_request=crowdsec_http_request,
+        )
     end
     storage = open_store(cfg.daemon.db_path)
     control = ControlServer(cfg.daemon.socket_path)
@@ -106,7 +131,90 @@ function MLBanDaemon(
     update_intel_entries!(metrics, feed_entry_counts(intel))
     on_alert_metric = (ch, st) -> record_alert_metric!(metrics, ch, st)
     alerts = alert_http_post === nothing ? AlertManager(cfg.alerts; on_metric=on_alert_metric) : AlertManager(cfg.alerts; http_post=alert_http_post, on_metric=on_alert_metric)
-    return MLBanDaemon(cfg, svcs, pipelines, storage, control, metrics, geoip, intel, alerts, Ref(false), Task[], 0.0)
+
+    d_ref = Ref{Union{MLBanDaemon,Nothing}}(nothing)
+    on_cl_metric = (k, st) -> record_cluster_metric!(metrics, k, st)
+    status_prov = () -> d_ref[] === nothing ? Dict{String,Any}() : handle_control_command!(d_ref[]::MLBanDaemon, Dict{String,Any}("cmd" => "status"))
+    on_pol = pol -> d_ref[] === nothing ? false : _apply_cluster_policy!(d_ref[]::MLBanDaemon, pol)
+
+    cluster = if cluster_http_post === nothing
+        ClusterManager(cfg.cluster, storage; status_provider=status_prov, on_policy=on_pol, on_metric=on_cl_metric)
+    else
+        ClusterManager(cfg.cluster, storage; http_post=cluster_http_post, status_provider=status_prov, on_policy=on_pol, on_metric=on_cl_metric)
+    end
+
+    cluster_mount = (cfg.cluster.enabled && cfg.cluster.role === :collector) ?
+        ((m, p, h, b) -> handle_cluster_http_request!(cluster, m, p, h, b)) : nothing
+
+    webui = WebUIServer(
+        cfg.webui;
+        overview_fn = () -> begin
+            dm = d_ref[]::MLBanDaemon
+            st = handle_control_command!(dm, Dict{String,Any}("cmd" => "status"))
+            st["observability"] = fetch_observability_summary(dm.storage)
+            st
+        end,
+        decisions_fn = (svc_s, nid, act, lim) -> begin
+            dm = d_ref[]::MLBanDaemon
+            svc_sym = isempty(strip(svc_s)) ? nothing : Symbol(lowercase(strip(svc_s)))
+            fetch_recent_decisions(dm.storage; service=svc_sym, node_id=nid, action=act, limit=lim)
+        end,
+        timeseries_fn = (win, svc_s) -> begin
+            dm = d_ref[]::MLBanDaemon
+            svc_sym = isempty(strip(svc_s)) ? nothing : Symbol(lowercase(strip(svc_s)))
+            fetch_decisions_timeseries(dm.storage; window_sec=win, service=svc_sym)
+        end,
+        explain_fn = (ip, svc_s) -> handle_control_command!(d_ref[]::MLBanDaemon, Dict{String,Any}("cmd" => "explain", "ip" => ip, "service" => svc_s)),
+        nodes_fn = () -> fetch_cluster_nodes(storage),
+        action_fn = (act, body) -> begin
+            dm = d_ref[]::MLBanDaemon
+            req = Dict{String,Any}("cmd" => act)
+            for (k, v) in body
+                req[string(k)] = v
+            end
+            handle_control_command!(dm, req)
+        end,
+        cluster_fn = cluster_mount,
+    )
+
+    d = MLBanDaemon(cfg, svcs, pipelines, storage, control, metrics, geoip, intel, alerts, cluster, webui, Ref(false), Task[], 0.0)
+    d_ref[] = d
+    return d
+end
+
+function _apply_cluster_policy!(d::MLBanDaemon, pol::AbstractDict)::Bool
+    kind = lowercase(strip(string(get(pol, "kind", ""))))
+    svc_sym = Symbol(lowercase(strip(string(get(pol, "service", "")))))
+    ip_raw = strip(string(get(pol, "ip", "")))
+    canon_ip = canonicalize_ip(ip_raw)
+    canon_ip === nothing && return false
+    pipe = get(d.pipelines, svc_sym, nothing)
+    pipe === nothing && return false
+
+    now_ts = time()
+    if kind == "global_ban"
+        fv = ntuple(_ -> 0.0f0, NUM_FEATURES)
+        sc = Float32(get(pol, "score", 0.96))
+        rsn = string(get(pol, "reason", "cluster_global_ban"))
+        origin = string(get(pol, "origin_node", "collector"))
+        dec = Decision(svc_sym, canon_ip, now_ts, sc, NaN32, sc, pipe.cfg.ml.ban_threshold, :ban, rsn, fv, ZERO_ROBUST, :cluster, "", UInt32(0), "", NaN32, origin)
+        on_be = ev_sym -> record_backend_metric!(pipe.metrics, ev_sym)
+        final_dec = execute_ban!(pipe.actuator, dec; on_backend_event=on_be)
+        if final_dec.action in (:ban, :dry_ban)
+            record_member_ban!(pipe.metrics, :cluster)
+            record_decision!(d.storage, final_dec; node_id=origin)
+            return true
+        end
+        return false
+    elseif kind == "global_unban"
+        ok, _ = execute_unban!(pipe.actuator, canon_ip; invoke_fail2ban=true, now_ts=now_ts)
+        if ok
+            record_unban_metric!(pipe.metrics, :admin)
+            record_feedback_for_ip!(d.storage, svc_sym, canon_ip, 0, "cluster_unban"; now_ts=now_ts, node_id=string(get(pol, "origin_node", "collector")))
+        end
+        return ok
+    end
+    return false
 end
 
 function _model_snapshot_path(d::MLBanDaemon, svc::Symbol)::String
@@ -156,7 +264,7 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
     end
 
     t0_ns = time_ns()
-    fv, rs, ss, flash = lock(pipe.lock) do
+    fv, rs, ss, flash, seq_len = lock(pipe.lock) do
         f, r = extract_all(pipe.windows, ip, ts)
         s = subnet_signals(pipe.subnets, ip, ts)
         fc = is_flash_crowd(
@@ -164,7 +272,9 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
             active_ip_count(pipe.windows);
             rate_multiplier=pipe.cfg.ml.flash_crowd_rate_multiplier,
         )
-        (f, r, s, fc)
+        sl = (pipe.cfg.ensemble.enabled && pipe.cfg.ensemble.seq_enabled) ?
+            extract_event_sequence!(pipe.seq_buf, pipe.windows, ip, ts, pipe.cfg.ensemble.seq_len) : 0
+        (f, r, s, fc, sl)
     end
     if fv === nothing
         intel_ctx.force_ban || return nothing
@@ -172,7 +282,12 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
         rs = ZERO_ROBUST
     end
 
-    dec = evaluate_ip!(pipe.engine, ip, fv, ts; flash_crowd=flash, robust=rs, subnet=ss, intel=intel_ctx)
+    dec = evaluate_ip!(
+        pipe.engine, ip, fv, ts;
+        flash_crowd=flash, robust=rs, subnet=ss, intel=intel_ctx,
+        seq_buf=seq_len >= 4 ? pipe.seq_buf : nothing,
+        seq_len=seq_len,
+    )
     eval_dur = (time_ns() - t0_ns) * 1e-9
     if dec.reason == "warming_up_outlier_skipped"
         inc_metric!(pipe.metrics.warmup_outliers_rejected)
@@ -180,27 +295,29 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
 
     if dec.action === :ban
         record_member_ban!(pipe.metrics, dec.member)
+        seq_json = seq_len >= 4 ? encode_seq_json(pipe.seq_buf, seq_len) : ""
         cidr = (dec.member === :subnet && should_ban_subnet_cidr(ss, pipe.cfg.ensemble)) ? subnet_cidr_for(ip) : nothing
         jitter = (d.running[] && pipe.cfg.ensemble.enabled && !intel_ctx.force_ban) ? Float64(pipe.cfg.ensemble.ban_jitter_sec) : 0.0
+        on_be = ev_sym -> record_backend_metric!(pipe.metrics, ev_sym)
         if jitter > 0.0
             delay = rand() * jitter
             @async begin
                 sleep(delay)
-                final_dec = execute_ban!(pipe.actuator, dec; subnet_cidr=cidr)
+                final_dec = execute_ban!(pipe.actuator, dec; subnet_cidr=cidr, on_backend_event=on_be)
                 record_eval_metric!(pipe.metrics, final_dec.action, eval_dur, final_dec.score_final)
-                startswith(final_dec.reason, "fail2ban_error:") && inc_metric!(pipe.metrics.f2b_errors)
                 if final_dec.action in (:ban, :dry_ban, :circuit_break)
-                    record_decision!(d.storage, final_dec)
+                    record_decision!(d.storage, final_dec; seq_json=seq_json, node_id=d.cfg.cluster.node_id)
+                    enqueue_cluster_decision!(d.cluster, final_dec; seq_json=seq_json)
                     enqueue_alert!(d.alerts, AlertEvent(final_dec, pipe.cfg.actuator.jail_name))
                 end
             end
             return dec
         else
-            final_dec = execute_ban!(pipe.actuator, dec; subnet_cidr=cidr)
+            final_dec = execute_ban!(pipe.actuator, dec; subnet_cidr=cidr, on_backend_event=on_be)
             record_eval_metric!(pipe.metrics, final_dec.action, eval_dur, final_dec.score_final)
-            startswith(final_dec.reason, "fail2ban_error:") && inc_metric!(pipe.metrics.f2b_errors)
             if final_dec.action in (:ban, :dry_ban, :circuit_break)
-                record_decision!(d.storage, final_dec)
+                record_decision!(d.storage, final_dec; seq_json=seq_json, node_id=d.cfg.cluster.node_id)
+                enqueue_cluster_decision!(d.cluster, final_dec; seq_json=seq_json)
                 enqueue_alert!(d.alerts, AlertEvent(final_dec, pipe.cfg.actuator.jail_name))
             end
             return final_dec
@@ -240,8 +357,9 @@ end
 function _retrain_service!(d::MLBanDaemon, pipe::ServicePipeline; force::Bool=false)
     t0_ns = time_ns()
     rows = fetch_feedback_rows(d.storage, pipe.name; max_per_ip=pipe.cfg.ml.poison_feedback_per_ip_cap)
+    fb_seqs = fetch_feedback_sequences(d.storage, pipe.name; max_per_ip=pipe.cfg.ml.poison_feedback_per_ip_cap)
     canary = fetch_attack_canary(d.storage, pipe.name; limit=256)
-    metrics = retrain_hybrid!(pipe.engine, rows; canary=canary, force=force)
+    metrics = retrain_hybrid!(pipe.engine, rows; canary=canary, feedback_seqs=fb_seqs, force=force)
     mpath = _model_snapshot_path(d, pipe.name)
     if metrics.mode !== :rejected_poison_guard
         save_engine(pipe.engine, mpath)
@@ -282,14 +400,44 @@ function _resolve_service_arg(d::MLBanDaemon, raw_svc::Any; allow_all::Bool=true
     return (true, sym, "")
 end
 
+function sync_crowdsec_unbans!(d::MLBanDaemon; now_ts::Float64=time())::Dict{Symbol,Int}
+    recorded = Dict{Symbol,Int}()
+    for svc in d.service_order
+        pipe = d.pipelines[svc]
+        mode = pipe.cfg.actuator.mode
+        ((mode === :crowdsec || mode === :both) && pipe.cfg.actuator.crowdsec.sync_external_unbans) || continue
+        unbanned_ips = reconcile_crowdsec_unbans!(pipe.actuator, svc, now_ts)
+        isempty(unbanned_ips) && continue
+        n_svc = 0
+        for canon_ip in unbanned_ips
+            record_unban_metric!(pipe.metrics, :crowdsec_sync)
+            fallback_fv = lock(pipe.lock) do
+                extract_features(pipe.windows, canon_ip, now_ts)
+            end
+            n_fb = record_feedback_for_ip!(d.storage, svc, canon_ip, 0, "crowdsec_unban"; fallback_fv=fallback_fv, now_ts=now_ts)
+            n_svc += n_fb
+            @info "Detected external CrowdSec unban; recorded FP feedback and granted immunity" service=svc ip=canon_ip feedback_rows=n_fb
+        end
+        recorded[svc] = n_svc
+    end
+    return recorded
+end
+
 function _pipeline_status_dict(d::MLBanDaemon, pipe::ServicePipeline)::Dict{String,Any}
     fb = feedback_counts(d.storage; service=pipe.name)
     bstats = normal_buffer_stats(pipe.engine)
+    cs_tracked = lock(() -> length(pipe.actuator.crowdsec_tracked), pipe.actuator.lock)
+    seq_active, seq_arch = lock(pipe.engine.lock) do
+        sm = pipe.engine.seq_model
+        (sm !== nothing, sm === nothing ? nothing : String(sm.arch))
+    end
     return Dict{String,Any}(
         "service" => String(pipe.name),
         "jail_name" => pipe.cfg.actuator.jail_name,
         "actuator_mode" => String(pipe.cfg.actuator.mode),
         "engine_mode" => String(engine_mode(pipe.engine)),
+        "sequence_active" => seq_active,
+        "sequence_arch" => seq_arch,
         "lines_processed" => pipe.lines_processed,
         "ignored_lines" => pipe.ignored_lines,
         "parse_errors" => pipe.parse_errors,
@@ -299,6 +447,11 @@ function _pipeline_status_dict(d::MLBanDaemon, pipe::ServicePipeline)::Dict{Stri
         "total_bans" => pipe.actuator.total_bans,
         "total_dry_bans" => pipe.actuator.total_dry_bans,
         "total_circuit_breaks" => pipe.actuator.total_circuit_breaks,
+        "total_f2b_errors" => pipe.actuator.total_f2b_errors,
+        "total_crowdsec_bans" => pipe.actuator.total_crowdsec_bans,
+        "total_crowdsec_captchas" => pipe.actuator.total_crowdsec_captchas,
+        "total_crowdsec_errors" => pipe.actuator.total_crowdsec_errors,
+        "crowdsec_tracked" => cs_tracked,
         "bans_by_member" => Dict{String,Int}(String(k) => v for (k, v) in pipe.engine.bans_by_member),
         "warmup_rejected" => pipe.engine.warmup_rejected,
         "normal_buffer_size" => bstats.size,
@@ -317,7 +470,7 @@ Handle JSON control commands over the Unix Domain Socket.
 """
 function _explain_service_ip(d::MLBanDaemon, pipe::ServicePipeline, canon_ip::AbstractString, intel::IPIntelContext, now_ts::Float64)::Dict{String,Any}
     act_state = ip_actuator_state(pipe.actuator, canon_ip, now_ts)
-    w_count, last_seen, fv, rs, ss, flash = lock(pipe.lock) do
+    w_count, last_seen, fv, rs, ss, flash, seq_len = lock(pipe.lock) do
         w = get(pipe.windows.windows, canon_ip, nothing)
         wc = w === nothing ? 0 : w.count
         ls = w === nothing ? 0.0 : w.last_seen
@@ -329,10 +482,17 @@ function _explain_service_ip(d::MLBanDaemon, pipe::ServicePipeline, canon_ip::Ab
             active_ip_count(pipe.windows);
             rate_multiplier=pipe.cfg.ml.flash_crowd_rate_multiplier,
         )
-        (wc, ls, f, r, s, fc)
+        sl = (pipe.cfg.ensemble.enabled && pipe.cfg.ensemble.seq_enabled) ?
+            extract_event_sequence!(pipe.seq_buf, pipe.windows, canon_ip, ref_ts, pipe.cfg.ensemble.seq_len) : 0
+        (wc, ls, f, r, s, fc, sl)
     end
 
-    live_eval = fv === nothing ? nothing : inspect_ip(pipe.engine, canon_ip, fv; flash_crowd=flash, robust=rs, subnet=ss, intel=intel)
+    live_eval = fv === nothing ? nothing : inspect_ip(
+        pipe.engine, canon_ip, fv;
+        flash_crowd=flash, robust=rs, subnet=ss, intel=intel,
+        seq_buf=seq_len >= 4 ? pipe.seq_buf : nothing,
+        seq_len=seq_len,
+    )
     rtau = pipe.cfg.ensemble.robust_tau
     rnames = if pipe.name === :ssh
         ("fails_long", "distinct_failed_users_long", "invalid_users_long", "fails_per_min_long")
@@ -340,6 +500,8 @@ function _explain_service_ip(d::MLBanDaemon, pipe::ServicePipeline, canon_ip::Ab
         ("sasl_fails_long", "distinct_failed_accts_long", "rcpt_5xx_long", "fails_per_min_long")
     elseif pipe.name === :ftp
         ("ftp_fails_long", "distinct_failed_users_long", "invalid_or_abuse_long", "fails_per_min_long")
+    elseif pipe.name === :vpn
+        ("vpn_fails_long", "distinct_failed_peers_long", "mac_or_auth_fails_long", "fails_per_min_long")
     else
         ("err_4xx_long", "distinct_404_long", "err_5xx_slow_long", "bad_per_min_long")
     end
@@ -395,6 +557,9 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
         tot_bans = 0
         tot_dry = 0
         tot_cb = 0
+        tot_cs_bans = 0
+        tot_cs_captchas = 0
+        tot_cs_err = 0
         tot_tp = 0
         tot_fp = 0
 
@@ -410,6 +575,9 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
             tot_bans += pdict["total_bans"]
             tot_dry += pdict["total_dry_bans"]
             tot_cb += pdict["total_circuit_breaks"]
+            tot_cs_bans += pdict["total_crowdsec_bans"]
+            tot_cs_captchas += pdict["total_crowdsec_captchas"]
+            tot_cs_err += pdict["total_crowdsec_errors"]
             tot_tp += pdict["feedback_tp"]
             tot_fp += pdict["feedback_fp"]
         end
@@ -426,8 +594,12 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
             "total_bans" => tot_bans,
             "total_dry_bans" => tot_dry,
             "total_circuit_breaks" => tot_cb,
+            "total_crowdsec_bans" => tot_cs_bans,
+            "total_crowdsec_captchas" => tot_cs_captchas,
+            "total_crowdsec_errors" => tot_cs_err,
             "feedback_tp" => tot_tp,
             "feedback_fp" => tot_fp,
+            "cluster" => cluster_status_dict(d.cluster),
             "services" => svc_map,
         )
     elseif cmd == "unban"
@@ -464,7 +636,11 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
                 fallback_fv = lock(pipe.lock) do
                     extract_features(pipe.windows, canon_ip, now_ts)
                 end
-                total_fb += record_feedback_for_ip!(d.storage, s, canon_ip, 0, "admin_unban"; fallback_fv=fallback_fv, now_ts=now_ts)
+                total_fb += record_feedback_for_ip!(d.storage, s, canon_ip, 0, "admin_unban"; fallback_fv=fallback_fv, now_ts=now_ts, node_id=d.cfg.cluster.node_id)
+                enqueue_cluster_feedback!(d.cluster, s, canon_ip, 0, "admin_unban", fallback_fv; now_ts=now_ts)
+                if Bool(get(req, "global", false)) && d.cfg.cluster.enabled && d.cfg.cluster.role === :collector
+                    publish_global_policy!(d.cluster, "global_unban", s, canon_ip, 0.0, "collector_admin_unban"; now_ts=now_ts)
+                end
             end
         end
 
@@ -539,11 +715,16 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
             something(extract_features(pipe.windows, canon_ip, now_ts), ntuple(_ -> 0.0f0, NUM_FEATURES))
         end
         dec = Decision(pipe.name, canon_ip, now_ts, 1.0f0, 1.0f0, 1.0f0, pipe.cfg.ml.ban_threshold, :ban, "manual_admin_ban", fv)
-        final_dec = execute_ban!(pipe.actuator, dec; force=true)
+        final_dec = execute_ban!(pipe.actuator, dec; force=true, on_backend_event = ev_sym -> record_backend_metric!(pipe.metrics, ev_sym))
         record_member_ban!(pipe.metrics, :manual)
         purge_ip!(pipe.engine, canon_ip)
-        did = record_decision!(d.storage, final_dec)
-        record_feedback_for_ip!(d.storage, pipe.name, canon_ip, 1, "admin_ban"; fallback_fv=fv, max_decisions=1, now_ts=now_ts)
+        did = record_decision!(d.storage, final_dec; node_id=d.cfg.cluster.node_id)
+        record_feedback_for_ip!(d.storage, pipe.name, canon_ip, 1, "admin_ban"; fallback_fv=fv, max_decisions=1, now_ts=now_ts, node_id=d.cfg.cluster.node_id)
+        enqueue_cluster_decision!(d.cluster, final_dec)
+        enqueue_cluster_feedback!(d.cluster, pipe.name, canon_ip, 1, "admin_ban", fv; now_ts=now_ts)
+        if Bool(get(req, "global", false)) && d.cfg.cluster.enabled && d.cfg.cluster.role === :collector
+            publish_global_policy!(d.cluster, "global_ban", pipe.name, canon_ip, 1.0, "collector_manual_ban"; now_ts=now_ts)
+        end
         return Dict{String,Any}(
             "ok" => true,
             "service" => String(pipe.name),
@@ -627,6 +808,38 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
         )
     elseif cmd == "alert-test"
         return send_test_alert!(d.alerts)
+    elseif cmd == "cluster-status"
+        st = cluster_status_dict(d.cluster)
+        st["ok"] = true
+        return st
+    elseif cmd == "crowdsec-status"
+        ok_s, svc_filter, err_s = _resolve_service_arg(d, get(req, "service", nothing); allow_all=true)
+        !ok_s && return Dict{String,Any}("ok" => false, "error" => err_s)
+        target_svcs = svc_filter === nothing ? d.service_order : [svc_filter]
+        auth_cache = Dict{Tuple{String,String,String},Dict{String,Any}}()
+        svc_out = Dict{String,Any}()
+        all_ok = true
+        for s in target_svcs
+            pipe = d.pipelines[s]
+            creds = resolve_crowdsec_credentials(pipe.cfg.actuator.crowdsec)
+            cache_key = (creds.url, creds.machine_id, creds.password)
+            lapi_st = get!(auth_cache, cache_key) do
+                check_lapi_status!(pipe.actuator.crowdsec)
+            end
+            lapi_ok = get(lapi_st, "ok", false) == true
+            all_ok &= lapi_ok
+            svc_out[String(s)] = Dict{String,Any}(
+                "actuator_mode" => String(pipe.cfg.actuator.mode),
+                "scenario" => "$(pipe.cfg.actuator.crowdsec.scenario_prefix)/$(s)",
+                "decision_type" => pipe.cfg.actuator.crowdsec.decision_type,
+                "captcha_escalate_score" => Float64(pipe.cfg.actuator.crowdsec.captcha_escalate_score),
+                "origin" => pipe.cfg.actuator.crowdsec.origin,
+                "sync_external_unbans" => pipe.cfg.actuator.crowdsec.sync_external_unbans,
+                "tracked_decisions" => lock(() -> length(pipe.actuator.crowdsec_tracked), pipe.actuator.lock),
+                "lapi" => lapi_st,
+            )
+        end
+        return Dict{String,Any}("ok" => all_ok, "services" => svc_out)
     else
         return Dict{String,Any}("ok" => false, "error" => "unknown command: $cmd")
     end
@@ -639,6 +852,10 @@ function start_daemon!(d::MLBanDaemon)
     start_control_server!(d.control, req -> handle_control_command!(d, req))
     start_metrics_server!(d.metrics, () -> _sync_metrics!(d))
     start_alerts!(d.alerts)
+    start_webui_server!(d.webui)
+    share_collector_port = d.cfg.webui.enabled && d.cfg.cluster.enabled && d.cfg.cluster.role === :collector &&
+        d.cfg.webui.host == d.cfg.cluster.bind_host && d.cfg.webui.port == d.cfg.cluster.bind_port
+    start_cluster!(d.cluster; start_http_server=!share_collector_port)
 
     if d.cfg.intel.enabled && !isempty(d.cfg.intel.feeds)
         intel_init = @async begin
@@ -661,7 +878,7 @@ function start_daemon!(d::MLBanDaemon)
         end
     end
 
-    min_retrain_min = minimum(d.pipelines[s].cfg.ml.retrain_interval_minutes for s in d.service_order)
+    min_retrain_min = isempty(d.service_order) ? 60 : minimum(d.pipelines[s].cfg.ml.retrain_interval_minutes for s in d.service_order)
     retrain_sec = max(60.0, min_retrain_min * 60.0)
     intel_refresh_sec = max(60.0, d.cfg.intel.refresh_interval_minutes * 60.0)
     gc_task = @async begin
@@ -677,6 +894,11 @@ function start_daemon!(d::MLBanDaemon)
                     evict_stale!(pipe.windows, now_ts)
                     evict_subnets!(pipe.subnets, now_ts)
                 end
+            end
+            try
+                sync_crowdsec_unbans!(d; now_ts=now_ts)
+            catch e
+                @warn "Periodic CrowdSec unban sync failed" exception=e
             end
             if d.cfg.geoip.enabled
                 reload_geoip!(d.geoip; force=false)
@@ -719,6 +941,8 @@ function stop_daemon!(d::MLBanDaemon)
     d.running[] = false
     stop_control_server!(d.control)
     stop_metrics_server!(d.metrics)
+    stop_webui_server!(d.webui)
+    stop_cluster!(d.cluster)
     stop_alerts!(d.alerts)
     for svc in d.service_order
         jt = d.pipelines[svc].journal_tailer

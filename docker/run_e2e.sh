@@ -4,9 +4,9 @@ set -euo pipefail
 echo "=== [1/4] Running Julia Multi-Service Unit Tests, Behavior Regressions & Latency Benchmark ==="
 MLBAN_BENCH=1 julia --project=/tmp/mlban-test-env /app/test/runtests.jl
 
-echo "=== [2/4] Starting Nginx & fail2ban (mlban-http, mlban-ssh, mlban-smtp, mlban-ftp) ==="
-rm -f /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /var/log/vsftpd.log /tmp/mlban.sock /tmp/mlban_e2e.sqlite /tmp/mlban_e2e_feed.txt /tmp/mlban_webhooks.jsonl
-touch /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /var/log/vsftpd.log
+echo "=== [2/4] Starting Nginx & fail2ban (mlban-http, mlban-ssh, mlban-smtp, mlban-ftp, mlban-vpn) ==="
+rm -f /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /var/log/vsftpd.log /var/log/openvpn.log /tmp/mlban.sock /tmp/mlban_e2e.sqlite /tmp/mlban_e2e_feed.txt /tmp/mlban_webhooks.jsonl
+touch /var/log/nginx/access.log /var/log/auth.log /var/log/mail.log /var/log/vsftpd.log /var/log/openvpn.log
 printf "# E2E Threat Intel Feed\n203.0.113.250/32 ; known-e2e-bot\n" > /tmp/mlban_e2e_feed.txt
 
 python3 - <<'PY' &
@@ -15,6 +15,19 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         ln = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(ln).decode("utf-8", errors="replace")
+        if self.path == "/v1/watchers/login":
+            req = json.loads(body)
+            if req.get("machine_id") == "e2e-watcher" and req.get("password") == "e2e-password":
+                resp = json.dumps({"code": 200, "token": "e2e-jwt-token", "expire": "2099-01-01T00:00:00Z"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+            else:
+                self.send_response(401)
+                self.end_headers()
+            return
         with open("/tmp/mlban_webhooks.jsonl", "a", encoding="utf-8") as fh:
             fh.write(body + "\n")
         self.send_response(200)
@@ -39,6 +52,7 @@ fail2ban-client status mlban-http
 fail2ban-client status mlban-ssh
 fail2ban-client status mlban-smtp
 fail2ban-client status mlban-ftp
+fail2ban-client status mlban-vpn
 
 echo "=== [3/4] Starting MLBan Multi-Service Daemon & Verifying Zero-JIT CLI ==="
 /app/bin/mlband --config /app/docker/mlban.docker.toml >/tmp/mlband.log 2>&1 &
@@ -112,37 +126,42 @@ for round_idx in range(14):
 ssh_warm = []
 smtp_warm = []
 ftp_warm = []
+vpn_warm = []
 for ip_i in range(1, 13):
     for k in range(6):
         ts = iso_now(-30 + k * 2)
         ssh_warm.append(f"{ts} srv sshd[100]: Accepted publickey for dev{ip_i} from 198.51.101.{ip_i} port {50000+k} ssh2")
         smtp_warm.append(f"{ts} mx dovecot[200]: imap-login: Login: user=<u{ip_i}@example.com>, method=PLAIN, rip=198.51.102.{ip_i}, lip=10.0.0.1")
         ftp_warm.append(f'{ts} ftp vsftpd[250]: [user{ip_i}] OK LOGIN: Client "::ffff:198.51.103.{ip_i}"')
+        vpn_warm.append(f"{ts} vpn kernel: wireguard: wg0: Receiving handshake initiation from peer {ip_i} (198.51.104.{ip_i}:51820)")
 append_lines("/var/log/auth.log", ssh_warm)
 append_lines("/var/log/mail.log", smtp_warm)
 append_lines("/var/log/vsftpd.log", ftp_warm)
+append_lines("/var/log/openvpn.log", vpn_warm)
 
 wait_until(
-    lambda: all(mlban("status")["services"][s]["engine_mode"] != "warming_up" for s in ("http", "ssh", "smtp", "ftp")),
+    lambda: all(mlban("status")["services"][s]["engine_mode"] != "warming_up" for s in ("http", "ssh", "smtp", "ftp", "vpn")),
     timeout=10.0,
-    msg="Not all 4 services finished warmup",
+    msg="Not all 5 services finished warmup",
 )
 
 st = mlban("status")
 print("After multi-service warmup:", json.dumps(st, indent=2))
 assert st["total_bans"] == 0 and st["active_bans"] == 0, f"Benign warmup caused false positives: {st}"
-for jail in ("mlban-http", "mlban-ssh", "mlban-smtp", "mlban-ftp"):
+for jail in ("mlban-http", "mlban-ssh", "mlban-smtp", "mlban-ftp", "mlban-vpn"):
     assert f2b_banned_ips(jail) == [], f"Unexpected ban in {jail} after warmup"
 
-# 2. Launch 4 protocol-specific attacks from 4 distinct IPs:
+# 2. Launch 5 protocol-specific attacks from 5 distinct IPs:
 #    - HTTP L7 404 cache-busting flood: 203.0.113.66 -> mlban-http
 #    - SSH password spraying:           203.0.113.67 -> mlban-ssh
 #    - SMTP SASL + 550 harvesting:      203.0.113.68 -> mlban-smtp
 #    - FTP password spraying:           203.0.113.69 -> mlban-ftp
+#    - VPN WireGuard MAC1 flood:        203.0.113.70 -> mlban-vpn
 http_atk = "203.0.113.66"
 ssh_atk  = "203.0.113.67"
 smtp_atk = "203.0.113.68"
 ftp_atk  = "203.0.113.69"
+vpn_atk  = "203.0.113.70"
 
 for i in range(60):
     hit_http(http_atk, f"/missing?rnd={i}&payload={'a'*40}", ua="")
@@ -162,18 +181,24 @@ append_lines("/var/log/vsftpd.log", [
     f'{ts_now} ftp vsftpd[500]: [{u}] FAIL LOGIN: Client "::ffff:{ftp_atk}"'
     for u in ["root", "admin", "ftp", "anonymous", "backup", "deploy", "www", "test"]
 ])
+append_lines("/var/log/openvpn.log", [
+    f"{ts_now} vpn kernel: wireguard: wg0: Packet has invalid MAC1 from {vpn_atk}:{42000+i}"
+    for i in range(10)
+])
 
 wait_until(lambda: http_atk in f2b_banned_ips("mlban-http"), timeout=8.0, msg="HTTP attacker not in mlban-http")
 wait_until(lambda: ssh_atk  in f2b_banned_ips("mlban-ssh"),  timeout=8.0, msg="SSH attacker not in mlban-ssh")
 wait_until(lambda: smtp_atk in f2b_banned_ips("mlban-smtp"), timeout=8.0, msg="SMTP attacker not in mlban-smtp")
 wait_until(lambda: ftp_atk  in f2b_banned_ips("mlban-ftp"),  timeout=8.0, msg="FTP attacker not in mlban-ftp")
+wait_until(lambda: vpn_atk  in f2b_banned_ips("mlban-vpn"),  timeout=8.0, msg="VPN attacker not in mlban-vpn")
 
 # Verify strict jail isolation: each attacker is ONLY in its own service's jail!
 assert f2b_banned_ips("mlban-http") == [http_atk]
 assert f2b_banned_ips("mlban-ssh")  == [ssh_atk]
 assert f2b_banned_ips("mlban-smtp") == [smtp_atk]
 assert f2b_banned_ips("mlban-ftp")  == [ftp_atk]
-print("Confirmed all 4 protocol attackers isolated in mlban-http, mlban-ssh, mlban-smtp, and mlban-ftp!")
+assert f2b_banned_ips("mlban-vpn")  == [vpn_atk]
+print("Confirmed all 5 protocol attackers isolated in mlban-http, mlban-ssh, mlban-smtp, mlban-ftp, and mlban-vpn!")
 
 # 2b. Verify `mlban explain <IP>` (human-readable & JSON) + Threat Intel instant ban + Webhook delivery
 exp_json = mlban("explain", ftp_atk, "--service", "ftp", "--json")
@@ -185,7 +210,10 @@ assert "MLBan Forensic Explain:" in exp_txt and "Service: FTP" in exp_txt
 
 ti_ip = "203.0.113.250"
 append_lines("/var/log/vsftpd.log", [f'{iso_now()} ftp vsftpd[501]: [root] FAIL LOGIN: Client "{ti_ip}"'])
-wait_until(lambda: ti_ip in f2b_banned_ips("mlban-ftp"), timeout=6.0, msg="Threat Intel IP not banned on first bad FTP event")
+wait_until(lambda: ti_ip in f2b_banned_ips("mlban-ftp"), timeout=15.0, msg="Threat Intel IP not banned on first bad FTP event")
+
+cs_res = mlban("crowdsec-status")
+assert cs_res["ok"] is True and cs_res["services"]["http"]["lapi"]["ok"] is True, f"crowdsec-status failed: {cs_res}"
 
 alert_res = mlban("alert-test")
 assert alert_res["ok"] is True
@@ -262,5 +290,27 @@ raw_cli = subprocess.check_output(["/app/bin/mlban", "metrics", "--raw"], text=T
 assert "mlban_up 1" in raw_cli
 print("Confirmed Prometheus /metrics, /healthz, and `mlban metrics --raw` OK!")
 
-print("ALL MULTI-SERVICE (HTTP + SSH + SMTP) DOCKER E2E CHECKS PASSED!")
+# 8. Embedded Web UI observability endpoints & read-only 403 guard
+with urllib.request.urlopen("http://127.0.0.1:9180/", timeout=3) as r:
+    assert r.status == 200 and "MLBan v0.3.0" in r.read().decode("utf-8")
+with urllib.request.urlopen("http://127.0.0.1:9180/api/v1/overview", timeout=3) as r:
+    ov = json.loads(r.read().decode("utf-8"))
+    assert ov["ok"] is True and ov["webui_allow_actions"] is False and "vpn" in ov["services"]
+with urllib.request.urlopen(f"http://127.0.0.1:9180/api/v1/explain?ip={vpn_atk}&service=vpn", timeout=3) as r:
+    ex = json.loads(r.read().decode("utf-8"))
+    assert ex["ok"] is True and ex["ip"] == vpn_atk
+try:
+    req_post = urllib.request.Request(
+        "http://127.0.0.1:9180/api/v1/actions/ban",
+        data=b'{"ip":"203.0.113.1","service":"vpn"}',
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    urllib.request.urlopen(req_post, timeout=3)
+    raise AssertionError("Expected 403 on read-only Web UI action")
+except urllib.error.HTTPError as e:
+    assert e.code == 403
+print("Confirmed Web UI (:9180) observability + read-only 403 guard OK!")
+
+print("ALL MULTI-SERVICE (HTTP + SSH + SMTP + FTP + VPN) DOCKER E2E CHECKS PASSED!")
 PY

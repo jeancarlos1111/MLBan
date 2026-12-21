@@ -11,13 +11,14 @@ using ..TrainingBuffer: BoundedTrainingBuffer, offer!, buffer_snapshot, buffer_s
 import ..TrainingBuffer: purge_ip!
 using ..IsolationForest: IsolationForestModel, fit_isolation_forest, anomaly_score, top_anomalous_features, scale_floors_for
 using ..SupervisedModel: SupervisedDetector, fit_supervised, predict_attack_prob
+using ..SequenceModel: SequenceDetector, SequenceScratch, fit_sequence_model, predict_sequence_prob!, synthetic_attack_sequences
 using ..RobustDetector: score_robust, robust_reason
 using ..SubnetDetector: score_subnet, subnet_reason
 
 export HybridDetector, evaluate_ip!, inspect_ip, fit_cold_start!, retrain_hybrid!, save_engine, load_engine!,
-       engine_mode, purge_ip!, normal_buffer_stats
+       engine_mode, purge_ip!, normal_buffer_stats, offer_normal_sequence!
 
-const MODEL_MAGIC = Vector{UInt8}(codeunits("MLBN1"))
+const MODEL_MAGIC = Vector{UInt8}(codeunits("MLBN2"))
 const HMAC_LEN = 32
 const ATTACK_FEATURE_SLOTS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15)
 
@@ -27,6 +28,10 @@ mutable struct HybridDetector
     ens_cfg::EnsembleConfig
     if_model::Union{IsolationForestModel,Nothing}
     sup_model::Union{SupervisedDetector,Nothing}
+    seq_model::Union{SequenceDetector,Nothing}
+    seq_scratch::SequenceScratch
+    normal_seqs::Vector{Matrix{Float32}}
+    normal_seq_ips::Vector{String}
     alpha::Float32
     warmup_buffer::BoundedTrainingBuffer
     warmup_rejected::Int
@@ -57,6 +62,10 @@ function HybridDetector(
         ensemble,
         nothing,
         nothing,
+        nothing,
+        SequenceScratch(ensemble.seq_hidden_dim, ensemble.seq_len),
+        Matrix{Float32}[],
+        String[],
         0.0f0,
         warmup_buf,
         0,
@@ -65,7 +74,7 @@ function HybridDetector(
         0,
         "none",
         rand(RandomDevice(), UInt64),
-        Dict{Symbol,Int}(:hybrid => 0, :robust => 0, :subnet => 0, :vote => 0),
+        Dict{Symbol,Int}(:hybrid => 0, :sequence => 0, :robust => 0, :subnet => 0, :vote => 0, :cluster => 0),
         Matrix{Float32}(undef, 1, NUM_FEATURES),
         ReentrantLock(),
         nothing,
@@ -97,6 +106,13 @@ cannot poison the initial Isolation Forest.
         (fv[6] >= 0.80f0) && return true
         (fv[5] >= 0.85f0 && fv[12] >= 0.5f0) && return true
         (fv[10] >= 0.85f0 && fv[12] >= 0.5f0) && return true
+        (fv[11] >= 0.50f0 || fv[15] >= 0.50f0) && return true
+        return false
+    elseif service === :vpn
+        # Slots: 5=handshake_fail, 6=auth_fail, 9=mac_tls_fail, 10=preauth_drop, 11=proto_anomaly, 12=zero_tunnel_flag, 15=timeout
+        (fv[9] >= 0.70f0) && return true
+        (fv[5] >= 0.85f0 && fv[12] >= 0.5f0) && return true
+        (fv[6] >= 0.85f0 && fv[12] >= 0.5f0) && return true
         (fv[11] >= 0.50f0 || fv[15] >= 0.50f0) && return true
         return false
     else
@@ -140,6 +156,15 @@ function _synthetic_attack_canaries(service::Symbol)::Vector{FeatureVector}
             # FTP preauth / timeout flood
             (1.0f0, 0.5f0, 1.8f0, 0.5f0, 0.2f0, 0.0f0, 0.2f0, 0.5f0, 0.0f0, 0.85f0, 0.0f0, 1.0f0, 900.0f0, 0.08f0, 0.85f0, 1.0f0),
         ]
+    elseif service === :vpn
+        return FeatureVector[
+            # WireGuard / OpenVPN invalid MAC1 / tls-crypt key probe flood
+            (1.5f0, 0.8f0, 2.5f0, 0.7f0, 0.95f0, 0.0f0, 0.0f0, 0.0f0, 0.95f0, 0.1f0, 0.0f0, 1.0f0, 80.0f0, 0.08f0, 0.0f0, 3.0f0),
+            # OpenVPN AUTH_FAILED credential spraying across users
+            (1.2f0, 0.6f0, 2.0f0, 0.6f0, 0.2f0, 0.95f0, 0.90f0, 2.8f0, 0.0f0, 0.1f0, 0.0f0, 1.0f0, 120.0f0, 0.10f0, 0.0f0, 2.5f0),
+            # VPN handshake timeout / replay anomaly flood
+            (1.0f0, 0.5f0, 1.8f0, 0.5f0, 0.85f0, 0.0f0, 0.2f0, 0.5f0, 0.1f0, 0.4f0, 0.80f0, 1.0f0, 800.0f0, 0.08f0, 0.85f0, 2.0f0),
+        ]
     else
         return FeatureVector[
             # HTTP 404 cache-busting flood with empty UA
@@ -176,7 +201,38 @@ function purge_ip!(det::HybridDetector, ip::AbstractString)::Int
     lock(det.lock) do
         r1 = purge_ip!(det.normal_buf, ip)
         r2 = purge_ip!(det.warmup_buffer, ip)
-        return r1 + r2
+        ip_s = String(ip)
+        r3 = 0
+        if !isempty(det.normal_seq_ips)
+            keep = findall(x -> x != ip_s, det.normal_seq_ips)
+            r3 = length(det.normal_seq_ips) - length(keep)
+            if r3 > 0
+                det.normal_seqs = det.normal_seqs[keep]
+                det.normal_seq_ips = det.normal_seq_ips[keep]
+            end
+        end
+        return r1 + r2 + r3
+    end
+end
+
+function offer_normal_sequence!(det::HybridDetector, ip::AbstractString, seq::AbstractMatrix{Float32}, valid_len::Int)
+    valid_len >= 4 || return false
+    max_cap = 256
+    lock(det.lock) do
+        ip_s = String(ip)
+        # Cap per-IP sequence samples to 4 to prevent buffer domination
+        ip_cnt = count(==(ip_s), det.normal_seq_ips)
+        ip_cnt >= 4 && return false
+        mat = copy(view(seq, :, 1:valid_len))
+        if length(det.normal_seqs) < max_cap
+            push!(det.normal_seqs, mat)
+            push!(det.normal_seq_ips, ip_s)
+        else
+            idx = rand(1:max_cap)
+            det.normal_seqs[idx] = mat
+            det.normal_seq_ips[idx] = ip_s
+        end
+        return true
     end
 end
 
@@ -251,10 +307,11 @@ function retrain_hybrid!(
     feedback_rows::AbstractVector{Tuple{FeatureVector,Int,Bool,Float64}};
     extra_normal::AbstractVector{FeatureVector}=FeatureVector[],
     canary::AbstractVector{FeatureVector}=FeatureVector[],
+    feedback_seqs::AbstractVector{Tuple{Matrix{Float32},Int,Bool,Float64}}=Tuple{Matrix{Float32},Int,Bool,Float64}[],
     force::Bool=false,
 )::ModelMetrics
-    old_if, old_sup, old_alpha, buf_snap, anchor_snap = lock(det.lock) do
-        (det.if_model, det.sup_model, det.alpha, buffer_snapshot(det.normal_buf), copy(det.anchor_set))
+    old_if, old_sup, old_seq, old_alpha, buf_snap, anchor_snap, norm_seqs_snap = lock(det.lock) do
+        (det.if_model, det.sup_model, det.seq_model, det.alpha, buffer_snapshot(det.normal_buf), copy(det.anchor_set), copy(det.normal_seqs))
     end
 
     normal_pool = vcat(buf_snap, extra_normal)
@@ -393,6 +450,68 @@ function retrain_hybrid!(
         end
     end
 
+    # Train or refresh GRU/LSTM SequenceDetector when enabled and enough normal sequences exist
+    new_seq = old_seq
+    if det.ens_cfg.enabled && det.ens_cfg.seq_enabled
+        train_seqs = Matrix{Float32}[]
+        train_lbls = Float32[]
+        train_wts  = Float32[]
+
+        for s in norm_seqs_snap
+            push!(train_seqs, s)
+            push!(train_lbls, 0.0f0)
+            push!(train_wts, 1.0f0)
+        end
+        for (s, lbl, is_admin_fp, age_days) in feedback_seqs
+            push!(train_seqs, s)
+            push!(train_lbls, Float32(lbl))
+            decay = Float32(exp(-0.05 * max(age_days, 0.0)))
+            base_w = (lbl == 0 && is_admin_fp) ? det.cfg.fp_sample_weight : 1.5f0
+            push!(train_wts, max(base_w * decay, 0.1f0))
+        end
+
+        n_neg_seq = count(v -> v < 0.5f0, train_lbls)
+        n_pos_seq = length(train_lbls) - n_neg_seq
+        if n_neg_seq >= det.ens_cfg.seq_min_samples
+            # Always include protocol-specific synthetic temporal attack sequences so
+            # alternating-dilution & bimodal-IAT bots are detected even before manual TP labels accumulate.
+            synth = synthetic_attack_sequences(det.service, det.ens_cfg.seq_len; n_per_pattern=max(4, min(10, n_neg_seq ÷ 4)))
+            for s in synth
+                push!(train_seqs, s)
+                push!(train_lbls, 1.0f0)
+                push!(train_wts, 1.0f0)
+            end
+            try
+                cand_seq = fit_sequence_model(
+                    train_seqs,
+                    train_lbls,
+                    train_wts;
+                    arch=det.ens_cfg.seq_arch,
+                    hidden_dim=det.ens_cfg.seq_hidden_dim,
+                    max_seq_len=det.ens_cfg.seq_len,
+                    epochs=24,
+                )
+                new_seq = cand_seq
+            catch e
+                @warn "SequenceDetector retraining failed; keeping previous sequence model" service=det.service exception=e
+            end
+        elseif n_neg_seq >= 4 && n_pos_seq >= 4
+            try
+                new_seq = fit_sequence_model(
+                    train_seqs,
+                    train_lbls,
+                    train_wts;
+                    arch=det.ens_cfg.seq_arch,
+                    hidden_dim=det.ens_cfg.seq_hidden_dim,
+                    max_seq_len=det.ens_cfg.seq_len,
+                    epochs=24,
+                )
+            catch e
+                @warn "SequenceDetector retraining failed" service=det.service exception=e
+            end
+        end
+    end
+
     mode = new_sup === nothing ? :cold_start : :hybrid
     metrics = ModelMetrics(det.service, time(), mode, length(normal_pool), n_tp, n_fp, new_alpha, fp_suppression)
     anchor_cap = max(det.cfg.warmup_samples, 256)
@@ -405,6 +524,7 @@ function retrain_hybrid!(
             end
         end
         det.sup_model = new_sup
+        det.seq_model = new_seq
         det.alpha = new_alpha
         det.last_guard_reason = guard_reason
         det.last_metrics = metrics
@@ -421,6 +541,8 @@ function evaluate_ip!(
     robust::RobustSignals=ZERO_ROBUST,
     subnet::SubnetSignals=ZERO_SUBNET,
     intel::IPIntelContext=EMPTY_INTEL,
+    seq_buf::Union{AbstractMatrix{Float32},Nothing}=nothing,
+    seq_len::Int=0,
 )::Decision
     feeds_str = isempty(intel.feeds) ? "" : join(intel.feeds, ",")
     lock(det.lock) do
@@ -429,15 +551,19 @@ function evaluate_ip!(
             det.bans_by_member[intel.policy_member] = get(det.bans_by_member, intel.policy_member, 0) + 1
             purge_ip!(det.normal_buf, ip)
             reason = "member=$(intel.policy_member): $(intel.policy_reason)"
-            return Decision(det.service, String(ip), now_ts, 1.0f0, NaN32, 1.0f0, det.cfg.ban_threshold, :ban, reason, fv, robust, intel.policy_member, intel.country, intel.asn, feeds_str)
+            return Decision(det.service, String(ip), now_ts, 1.0f0, NaN32, 1.0f0, det.cfg.ban_threshold, :ban, reason, fv, robust, intel.policy_member, intel.country, intel.asn, feeds_str, NaN32, "")
         end
 
         if det.if_model === nothing
             if _is_obvious_warmup_outlier(fv, det.service)
                 det.warmup_rejected += 1
-                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up_outlier_skipped", fv, robust, :warmup, intel.country, intel.asn, feeds_str)
+                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up_outlier_skipped", fv, robust, :warmup, intel.country, intel.asn, feeds_str, NaN32, "")
             end
             offer!(det.warmup_buffer, ip, fv)
+            if seq_buf !== nothing && seq_len >= 4 && det.ens_cfg.seq_enabled && length(det.normal_seqs) < 256
+                push!(det.normal_seqs, copy(view(seq_buf, :, 1:seq_len)))
+                push!(det.normal_seq_ips, String(ip))
+            end
             if length(det.warmup_buffer) >= det.cfg.warmup_samples
                 snap = buffer_snapshot(det.warmup_buffer)
                 sub_k = det.ens_cfg.enabled ? det.ens_cfg.subspace_k : NUM_FEATURES
@@ -453,7 +579,7 @@ function evaluate_ip!(
                 det.last_metrics = ModelMetrics(det.service, now_ts, :cold_start, length(snap), 0, 0, 0.0f0, 0.0f0)
                 clear_buffer!(det.warmup_buffer)
             else
-                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up", fv, robust, :warmup, intel.country, intel.asn, feeds_str)
+                return Decision(det.service, String(ip), now_ts, 0.0f0, NaN32, 0.0f0, det.cfg.ban_threshold, :allow, "warming_up", fv, robust, :warmup, intel.country, intel.asn, feeds_str, NaN32, "")
             end
         end
 
@@ -461,10 +587,10 @@ function evaluate_ip!(
         s_if = anomaly_score(if_m, fv)
         ens = det.ens_cfg
 
-        # Office-NAT / authenticated-session guard for SSH, SMTP & FTP (hardened against E5 NAT abuse):
-        # Only dampen when verified logins exist AND absolute failure volume stays within nat_guard_max_fails
-        # and distinct failed accounts <= 2.
-        if (det.service === :ssh || det.service === :smtp || det.service === :ftp) && fv[12] < 0.5f0
+        # Office-NAT / authenticated-session guard for SSH, SMTP, FTP & VPN (hardened against E5 NAT abuse):
+        # Only dampen when verified logins/tunnels exist AND absolute failure volume stays within nat_guard_max_fails
+        # and distinct failed accounts/peers <= 2.
+        if (det.service === :ssh || det.service === :smtp || det.service === :ftp || det.service === :vpn) && fv[12] < 0.5f0
             bad_ratio_sum = fv[5] + fv[6] + fv[10] + fv[11] + fv[15]
             nat_abs_ok = !ens.enabled || (robust[2] <= 2.0f0 && robust[1] <= Float32(ens.nat_guard_max_fails))
             if bad_ratio_sum < 0.50f0 && nat_abs_ok
@@ -485,6 +611,11 @@ function evaluate_ip!(
             s_hybrid = clamp(s_hybrid + intel.score_boost, 0.0f0, 1.0f0)
         end
 
+        s_seq = NaN32
+        if ens.enabled && ens.seq_enabled && det.seq_model !== nothing && seq_buf !== nothing && seq_len >= 4
+            s_seq = predict_sequence_prob!(det.seq_model::SequenceDetector, seq_buf, seq_len, det.seq_scratch)
+        end
+
         threshold = det.cfg.ban_threshold
         if flash_crowd
             is_healthy_visitor = (fv[4] < 0.15f0) && (fv[5] < 0.20f0) && (fv[6] < 0.10f0) && (fv[15] < 0.10f0)
@@ -498,31 +629,63 @@ function evaluate_ip!(
 
         s_robust = ens.enabled ? score_robust(robust, det.service, ens) : 0.0f0
         s_subnet = ens.enabled ? score_subnet(subnet, robust, det.service, ens) : 0.0f0
-        s_final = max(s_hybrid, s_robust, s_subnet)
+        s_seq_eff = isnan(s_seq) ? 0.0f0 : s_seq
+        s_final = max(s_hybrid, s_seq_eff, s_robust, s_subnet)
 
         hit_hybrid = s_hybrid >= threshold
+        hit_seq    = ens.enabled && ens.seq_enabled && !isnan(s_seq) && (s_seq >= ens.seq_threshold)
         hit_robust = ens.enabled && (s_robust >= ens.robust_threshold)
         hit_subnet = ens.enabled && (s_subnet >= ens.subnet_threshold)
-        votes = ens.enabled ? (Int(s_hybrid >= ens.vote_threshold) + Int(s_robust >= ens.vote_threshold) + Int(s_subnet >= ens.vote_threshold)) : 0
+        votes = ens.enabled ? (
+            Int(s_hybrid >= ens.vote_threshold) +
+            Int(!isnan(s_seq) && s_seq >= ens.vote_threshold) +
+            Int(s_robust >= ens.vote_threshold) +
+            Int(s_subnet >= ens.vote_threshold)
+        ) : 0
         hit_vote = ens.enabled && (votes >= ens.vote_k)
-        is_ban = hit_hybrid || hit_robust || hit_subnet || hit_vote
+        is_ban = hit_hybrid || hit_seq || hit_robust || hit_subnet || hit_vote
 
         # Strict anti-poisoning admission: only clearly normal non-flash-crowd traffic enters the bounded buffer
         if !is_ban && s_final < det.cfg.poison_admit_score && !flash_crowd && intel.score_boost == 0.0f0
             offer!(det.normal_buf, ip, fv)
+            if seq_buf !== nothing && seq_len >= 4 && ens.seq_enabled
+                ip_s = String(ip)
+                ip_cnt = count(==(ip_s), det.normal_seq_ips)
+                if ip_cnt < 4
+                    mat = copy(view(seq_buf, :, 1:seq_len))
+                    if length(det.normal_seqs) < 256
+                        push!(det.normal_seqs, mat)
+                        push!(det.normal_seq_ips, ip_s)
+                    else
+                        idx = rand(1:256)
+                        det.normal_seqs[idx] = mat
+                        det.normal_seq_ips[idx] = ip_s
+                    end
+                end
+            end
         end
 
         if is_ban
             # Purge any prior "normal" samples from this IP so a boiling-frog attacker cannot leave residue
             purge_ip!(det.normal_buf, ip)
+            ip_s = String(ip)
+            if !isempty(det.normal_seq_ips)
+                keep = findall(x -> x != ip_s, det.normal_seq_ips)
+                if length(keep) < length(det.normal_seq_ips)
+                    det.normal_seqs = det.normal_seqs[keep]
+                    det.normal_seq_ips = det.normal_seq_ips[keep]
+                end
+            end
             member, detail = if hit_hybrid
                 (:hybrid, top_anomalous_features(if_m, fv; k=2))
+            elseif hit_seq
+                (:sequence, "$(ens.seq_arch)_temporal_prob=$(round(s_seq; digits=3)) (T=$(seq_len))")
             elseif hit_robust
                 (:robust, robust_reason(robust, det.service, ens))
             elseif hit_subnet
                 (:subnet, subnet_reason(subnet))
             else
-                (:vote, "vote($(votes)/3): $(top_anomalous_features(if_m, fv; k=1)), $(robust_reason(robust, det.service, ens))")
+                (:vote, "vote($(votes)/4): $(top_anomalous_features(if_m, fv; k=1)), $(robust_reason(robust, det.service, ens))")
             end
             det.bans_by_member[member] = get(det.bans_by_member, member, 0) + 1
             reason = ens.enabled ? "member=$(member): $(detail)" : detail
@@ -532,9 +695,9 @@ function evaluate_ip!(
             if flash_crowd
                 reason *= " (flash_crowd_guard)"
             end
-            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :ban, reason, fv, robust, member, intel.country, intel.asn, feeds_str)
+            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :ban, reason, fv, robust, member, intel.country, intel.asn, feeds_str, s_seq, "")
         else
-            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :allow, "normal", fv, robust, :allow, intel.country, intel.asn, feeds_str)
+            return Decision(det.service, String(ip), now_ts, s_if, s_sup, s_final, threshold, :allow, "normal", fv, robust, :allow, intel.country, intel.asn, feeds_str, s_seq, "")
         end
     end
 end
@@ -552,6 +715,8 @@ function inspect_ip(
     robust::RobustSignals=ZERO_ROBUST,
     subnet::SubnetSignals=ZERO_SUBNET,
     intel::IPIntelContext=EMPTY_INTEL,
+    seq_buf::Union{AbstractMatrix{Float32},Nothing}=nothing,
+    seq_len::Int=0,
 )::Dict{String,Any}
     lock(det.lock) do
         names = feature_names_for(det.service)
@@ -593,7 +758,7 @@ function inspect_ip(
         s_if_raw = anomaly_score(if_m, fv)
         s_if = s_if_raw
         nat_dampened = false
-        if (det.service === :ssh || det.service === :smtp || det.service === :ftp) && fv[12] < 0.5f0
+        if (det.service === :ssh || det.service === :smtp || det.service === :ftp || det.service === :vpn) && fv[12] < 0.5f0
             bad_ratio_sum = fv[5] + fv[6] + fv[10] + fv[11] + fv[15]
             nat_abs_ok = !ens.enabled || (robust[2] <= 2.0f0 && robust[1] <= Float32(ens.nat_guard_max_fails))
             if bad_ratio_sum < 0.50f0 && nat_abs_ok
@@ -613,6 +778,11 @@ function inspect_ip(
             s_hybrid = clamp(s_hybrid + intel.score_boost, 0.0f0, 1.0f0)
         end
 
+        s_seq = NaN32
+        if ens.enabled && ens.seq_enabled && det.seq_model !== nothing && seq_buf !== nothing && seq_len >= 4
+            s_seq = predict_sequence_prob!(det.seq_model::SequenceDetector, seq_buf, seq_len, det.seq_scratch)
+        end
+
         threshold = det.cfg.ban_threshold
         if flash_crowd
             is_healthy_visitor = (fv[4] < 0.15f0) && (fv[5] < 0.20f0) && (fv[6] < 0.10f0) && (fv[15] < 0.10f0)
@@ -625,19 +795,28 @@ function inspect_ip(
 
         s_robust = ens.enabled ? score_robust(robust, det.service, ens) : 0.0f0
         s_subnet = ens.enabled ? score_subnet(subnet, robust, det.service, ens) : 0.0f0
-        s_final = intel.force_ban ? 1.0f0 : max(s_hybrid, s_robust, s_subnet)
+        s_seq_eff = isnan(s_seq) ? 0.0f0 : s_seq
+        s_final = intel.force_ban ? 1.0f0 : max(s_hybrid, s_seq_eff, s_robust, s_subnet)
 
         hit_hybrid = s_hybrid >= threshold
+        hit_seq    = ens.enabled && ens.seq_enabled && !isnan(s_seq) && (s_seq >= ens.seq_threshold)
         hit_robust = ens.enabled && (s_robust >= ens.robust_threshold)
         hit_subnet = ens.enabled && (s_subnet >= ens.subnet_threshold)
-        votes = ens.enabled ? (Int(s_hybrid >= ens.vote_threshold) + Int(s_robust >= ens.vote_threshold) + Int(s_subnet >= ens.vote_threshold)) : 0
+        votes = ens.enabled ? (
+            Int(s_hybrid >= ens.vote_threshold) +
+            Int(!isnan(s_seq) && s_seq >= ens.vote_threshold) +
+            Int(s_robust >= ens.vote_threshold) +
+            Int(s_subnet >= ens.vote_threshold)
+        ) : 0
         hit_vote = ens.enabled && (votes >= ens.vote_k)
-        is_ban = intel.force_ban || hit_hybrid || hit_robust || hit_subnet || hit_vote
+        is_ban = intel.force_ban || hit_hybrid || hit_seq || hit_robust || hit_subnet || hit_vote
 
         member = if intel.force_ban
             intel.policy_member
         elseif hit_hybrid
             :hybrid
+        elseif hit_seq
+            :sequence
         elseif hit_robust
             :robust
         elseif hit_subnet
@@ -686,12 +865,15 @@ function inspect_ip(
                 "if" => round(Float64(s_if); digits=4),
                 "if_raw" => round(Float64(s_if_raw); digits=4),
                 "supervised" => isnan(s_sup) ? nothing : round(Float64(s_sup); digits=4),
+                "sequence" => isnan(s_seq) ? nothing : round(Float64(s_seq); digits=4),
+                "sequence_arch" => det.seq_model === nothing ? nothing : String(det.seq_model.arch),
                 "hybrid" => round(Float64(s_hybrid); digits=4),
                 "robust" => round(Float64(s_robust); digits=4),
                 "subnet" => round(Float64(s_subnet); digits=4),
                 "intel_boost" => round(Float64(intel.score_boost); digits=4),
                 "final" => round(Float64(s_final); digits=4),
                 "threshold" => round(Float64(threshold); digits=4),
+                "seq_threshold" => round(Float64(ens.seq_threshold); digits=4),
                 "robust_threshold" => round(Float64(ens.robust_threshold); digits=4),
                 "subnet_threshold" => round(Float64(ens.subnet_threshold); digits=4),
                 "votes" => votes,
@@ -752,6 +934,7 @@ function save_engine(det::HybridDetector, path::AbstractString)
             service=det.service,
             if_model=det.if_model,
             sup_model=det.sup_model,
+            seq_model=det.seq_model,
             alpha=det.alpha,
             last_metrics=det.last_metrics,
             anchor_set=copy(det.anchor_set),
@@ -814,6 +997,7 @@ function load_engine!(det::HybridDetector, path::AbstractString)::Bool
     lock(det.lock) do
         det.if_model = state.if_model
         det.sup_model = state.sup_model
+        det.seq_model = hasproperty(state, :seq_model) ? state.seq_model : nothing
         det.alpha = state.alpha
         det.last_metrics = state.last_metrics
         det.anchor_set = hasproperty(state, :anchor_set) ? collect(FeatureVector, state.anchor_set) : FeatureVector[]

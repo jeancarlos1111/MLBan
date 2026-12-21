@@ -127,6 +127,36 @@ warmup_samples = 10
 [services.ftp.actuator]
 jail_name = "mlban-ftp"
 
+[services.vpn]
+enabled = true
+paths = ["/var/log/openvpn.log"]
+format = "syslog_vpn"
+poll_interval_ms = 40
+start_at_end = false
+
+[services.vpn.windows]
+short_window_sec = 30.0
+medium_window_sec = 300.0
+long_window_sec = 900.0
+ip_ttl_sec = 1800.0
+eval_cooldown_sec = 0.1
+max_events_per_ip = 256
+
+[services.vpn.ml]
+ban_threshold = 0.88
+min_requests_to_score = 5
+min_feedback_for_supervised = 20
+warmup_samples = 10
+
+[services.vpn.actuator]
+jail_name = "mlban-vpn"
+
+[webui]
+enabled = true
+host = "127.0.0.1"
+port = 9180
+allow_actions = false
+
 [intel]
 enabled = true
 mode = "hybrid"
@@ -146,3 +176,10 @@ enabled = true
 url = "http://127.0.0.1:19109/alert"
 format = "json"
 timeout_sec = 3.0
+
+[crowdsec]
+lapi_url = "http://127.0.0.1:19109"
+machine_id = "e2e-watcher"
+password = "e2e-password"
+decision_type = "captcha"
+captcha_escalate_score = 0.97

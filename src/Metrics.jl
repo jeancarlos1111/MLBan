@@ -7,7 +7,8 @@ using ..Config: MetricsConfig
 
 export ServiceMetricsHandles, MetricsCollector,
        register_service_metrics!, inc_metric!, record_eval_metric!, record_member_ban!,
-       record_retrain_metric!, record_unban_metric!, record_intel_hit!, record_alert_metric!,
+       record_retrain_metric!, record_unban_metric!, record_backend_metric!,
+       record_intel_hit!, record_alert_metric!, record_cluster_metric!,
        update_intel_entries!, update_system_gauges!, update_service_gauges!,
        render_metrics, write_textfile_atomic,
        start_metrics_server!, stop_metrics_server!
@@ -38,11 +39,13 @@ struct ServiceMetricsHandles
     eval_duration::Prometheus.Histogram
     anomaly_score::Prometheus.Histogram
     ban_hybrid::Prometheus.Counter
+    ban_sequence::Prometheus.Counter
     ban_robust::Prometheus.Counter
     ban_subnet::Prometheus.Counter
     ban_vote::Prometheus.Counter
     ban_intel::Prometheus.Counter
     ban_geoip::Prometheus.Counter
+    ban_cluster::Prometheus.Counter
     ban_manual::Prometheus.Counter
     engine_mode::Prometheus.Gauge
     hybrid_alpha::Prometheus.Gauge
@@ -61,8 +64,12 @@ struct ServiceMetricsHandles
     active_bans::Prometheus.Gauge
     unban_admin::Prometheus.Counter
     unban_hook::Prometheus.Counter
+    unban_crowdsec::Prometheus.Counter
     unban_expired::Prometheus.Counter
     f2b_errors::Prometheus.Counter
+    crowdsec_ban::Prometheus.Counter
+    crowdsec_captcha::Prometheus.Counter
+    crowdsec_errors::Prometheus.Counter
 end
 
 mutable struct MetricsCollector
@@ -100,9 +107,12 @@ mutable struct MetricsCollector
     f_active_bans::Prometheus.Family
     f_unbans::Prometheus.Family
     f_f2b_errors::Prometheus.Family
+    f_cs_decisions::Prometheus.Family
+    f_cs_errors::Prometheus.Family
     f_intel_entries::Prometheus.Family
     f_intel_hits::Prometheus.Family
     f_alerts::Prometheus.Family
+    f_cluster_events::Prometheus.Family
     # Per-service handles
     services::Dict{Symbol,ServiceMetricsHandles}
     # Embedded lightweight HTTP server
@@ -168,11 +178,14 @@ function MetricsCollector(cfg::MetricsConfig)
     f_feedback        = Prometheus.Family{Prometheus.Gauge}("mlban_feedback_samples", "Stored feedback counts (tp / fp) in SQLite", (:service, :label); registry=reg)
 
     f_active_bans     = Prometheus.Family{Prometheus.Gauge}("mlban_active_bans", "Currently active IP/CIDR bans in BanActuator", (:service,); registry=reg)
-    f_unbans          = Prometheus.Family{Prometheus.Counter}("mlban_unbans_total", "Unban events by source (admin, fail2ban_hook, expired_ignored)", (:service, :source); registry=reg)
+    f_unbans          = Prometheus.Family{Prometheus.Counter}("mlban_unbans_total", "Unban events by source (admin, fail2ban_hook, crowdsec_sync, expired_ignored)", (:service, :source); registry=reg)
     f_f2b_errors      = Prometheus.Family{Prometheus.Counter}("mlban_fail2ban_errors_total", "Errors returned by fail2ban-client", (:service,); registry=reg)
+    f_cs_decisions    = Prometheus.Family{Prometheus.Counter}("mlban_crowdsec_decisions_total", "Decisions pushed to CrowdSec LAPI grouped by service and remediation type", (:service, :type); registry=reg)
+    f_cs_errors       = Prometheus.Family{Prometheus.Counter}("mlban_crowdsec_errors_total", "Errors returned when pushing or querying CrowdSec LAPI", (:service,); registry=reg)
     f_intel_entries   = Prometheus.Family{Prometheus.Gauge}("mlban_intel_entries", "Number of IP/CIDR entries loaded per Threat Intel feed", (:feed,); registry=reg)
     f_intel_hits      = Prometheus.Family{Prometheus.Counter}("mlban_intel_hits_total", "GeoIP and Threat Intel policy hits", (:service, :policy); registry=reg)
     f_alerts          = Prometheus.Family{Prometheus.Counter}("mlban_alerts_total", "Alerts processed by channel and status", (:channel, :status); registry=reg)
+    f_cluster_events  = Prometheus.Family{Prometheus.Counter}("mlban_cluster_events_total", "Multi-host cluster sync and policy application counters", (:kind, :status); registry=reg)
 
     return MetricsCollector(
         cfg, reg,
@@ -181,7 +194,8 @@ function MetricsCollector(cfg::MetricsConfig)
         f_evaluations, f_eval_duration, f_anomaly_score, f_ensemble_bans, f_engine_mode, f_hybrid_alpha,
         f_warmup_rejected, f_buf_samples, f_buf_ips, f_buf_subnets, f_buf_max_share,
         f_retrains, f_retrain_dur, f_feedback, f_active_bans, f_unbans, f_f2b_errors,
-        f_intel_entries, f_intel_hits, f_alerts,
+        f_cs_decisions, f_cs_errors,
+        f_intel_entries, f_intel_hits, f_alerts, f_cluster_events,
         Dict{Symbol,ServiceMetricsHandles}(),
         nothing, 0, Ref(false), nothing, ReentrantLock(),
     )
@@ -205,11 +219,13 @@ function register_service_metrics!(mc::MetricsCollector, service::Symbol)::Servi
         Prometheus.labels(mc.f_eval_duration, (service=s,)),
         Prometheus.labels(mc.f_anomaly_score, (service=s,)),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="hybrid")),
+        Prometheus.labels(mc.f_ensemble_bans, (service=s, member="sequence")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="robust")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="subnet")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="vote")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="intel")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="geoip")),
+        Prometheus.labels(mc.f_ensemble_bans, (service=s, member="cluster")),
         Prometheus.labels(mc.f_ensemble_bans, (service=s, member="manual")),
         Prometheus.labels(mc.f_engine_mode, (service=s,)),
         Prometheus.labels(mc.f_hybrid_alpha, (service=s,)),
@@ -228,8 +244,12 @@ function register_service_metrics!(mc::MetricsCollector, service::Symbol)::Servi
         Prometheus.labels(mc.f_active_bans, (service=s,)),
         Prometheus.labels(mc.f_unbans, (service=s, source="admin")),
         Prometheus.labels(mc.f_unbans, (service=s, source="fail2ban_hook")),
+        Prometheus.labels(mc.f_unbans, (service=s, source="crowdsec_sync")),
         Prometheus.labels(mc.f_unbans, (service=s, source="expired_ignored")),
         Prometheus.labels(mc.f_f2b_errors, (service=s,)),
+        Prometheus.labels(mc.f_cs_decisions, (service=s, type="ban")),
+        Prometheus.labels(mc.f_cs_decisions, (service=s, type="captcha")),
+        Prometheus.labels(mc.f_cs_errors, (service=s,)),
     )
     mc.services[service] = h
     return h
@@ -259,6 +279,8 @@ end
 @inline function record_member_ban!(h::ServiceMetricsHandles, member::Symbol)
     if member === :hybrid
         Prometheus.inc(h.ban_hybrid)
+    elseif member === :sequence
+        Prometheus.inc(h.ban_sequence)
     elseif member === :robust
         Prometheus.inc(h.ban_robust)
     elseif member === :subnet
@@ -269,9 +291,16 @@ end
         Prometheus.inc(h.ban_intel)
     elseif member === :geoip
         Prometheus.inc(h.ban_geoip)
+    elseif member === :cluster
+        Prometheus.inc(h.ban_cluster)
     elseif member === :manual
         Prometheus.inc(h.ban_manual)
     end
+    return nothing
+end
+
+function record_cluster_metric!(mc::MetricsCollector, kind::Symbol, status::Symbol)
+    Prometheus.inc(Prometheus.labels(mc.f_cluster_events, (kind=String(kind), status=String(status))))
     return nothing
 end
 
@@ -311,8 +340,23 @@ end
         Prometheus.inc(h.unban_admin)
     elseif source === :fail2ban_hook
         Prometheus.inc(h.unban_hook)
+    elseif source === :crowdsec_sync
+        Prometheus.inc(h.unban_crowdsec)
     elseif source === :expired_ignored
         Prometheus.inc(h.unban_expired)
+    end
+    return nothing
+end
+
+@inline function record_backend_metric!(h::ServiceMetricsHandles, ev::Symbol)
+    if ev === :fail2ban_error
+        Prometheus.inc(h.f2b_errors)
+    elseif ev === :crowdsec_ban
+        Prometheus.inc(h.crowdsec_ban)
+    elseif ev === :crowdsec_captcha
+        Prometheus.inc(h.crowdsec_captcha)
+    elseif ev === :crowdsec_error
+        Prometheus.inc(h.crowdsec_errors)
     end
     return nothing
 end

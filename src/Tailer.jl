@@ -140,10 +140,18 @@ function tail_loop!(t::LogTailer, callback::Function, running::Ref{Bool})
 end
 
 """
-Build a `journalctl -f` command in ISO-8601 format filtering specific systemd units.
+Build a `journalctl -f` command in ISO-8601 format filtering specific systemd units
+and/or kernel messages (`-k`, e.g. WireGuard kernel dynamic debug logs).
 """
-function build_journalctl_cmd(units::AbstractVector{<:AbstractString}; start_at_end::Bool=true)::Vector{String}
+function build_journalctl_cmd(
+    units::AbstractVector{<:AbstractString};
+    kernel::Bool=false,
+    start_at_end::Bool=true,
+)::Vector{String}
     cmd = ["journalctl", "-f", "-o", "short-iso"]
+    if kernel
+        push!(cmd, "-k")
+    end
     if start_at_end
         push!(cmd, "-n", "0")
     else
@@ -168,10 +176,11 @@ end
 function JournalTailer(
     units::AbstractVector{<:AbstractString};
     custom_cmd::AbstractVector{<:AbstractString}=String[],
+    kernel::Bool=false,
     start_at_end::Bool=true,
     retry_sec::Float64=1.0,
 )
-    c = isempty(custom_cmd) ? build_journalctl_cmd(units; start_at_end=start_at_end) : String[string(x) for x in custom_cmd]
+    c = isempty(custom_cmd) ? build_journalctl_cmd(units; kernel=kernel, start_at_end=start_at_end) : String[string(x) for x in custom_cmd]
     return JournalTailer(c, nothing, retry_sec)
 end
 
