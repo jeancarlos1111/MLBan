@@ -171,8 +171,26 @@ Los cuatro extractores producen un `FeatureVector = NTuple{16, Float32}` cuyas r
 
 ---
 
-## 9. Rendimiento y Validación
+## 9. Novedades `v1.0.0`: API REST v1, Dashboard SVG, Multi-Tenancy, Plugins y Auditoría Enterprise
+
+1. **Multi-Tenancy Lógico (`tenant_id`):**
+   - `MLBanDaemon` indexa pipelines por `(tenant_id, service)` (`tenant_pipelines`), manteniendo `pipelines` para `"default"` (retrocompatible).
+   - Aislamiento de modelos (`hybrid_<tenant>_<service>.jls`), whitelists dinámicas (`tenant_whitelists`), decisiones/feedback/model_runs/audit_log en SQLite WAL y alcance de API Keys RBAC.
+2. **Modo Enterprise y Auditoría Inmutable (`Audit.jl`):**
+   - Tabla `audit_log` con cadena criptográfica SHA-256 / HMAC-SHA256 (`prev_hash` → `entry_hash`) bajo `storage.lock`.
+   - Verificación determinista (`verify_audit_chain` / `GET /api/v1/audit/verify` / `mlban audit-verify`) y exportación compliance en **JSONL**, **CSV** y **CEF**.
+   - **RBAC** con API keys hasheadas en SHA-256 y comparación en tiempo constante: `viewer`, `operator`, `auditor` y `admin` con scope por `tenant_id` o `*`.
+3. **Plugins Comunitarios (`Plugins.jl`):**
+   - Manifiestos declarativos `plugin.toml` (`parser` sin ReDoS, `enricher` CIDR/HTTP, `actuator` webhook asíncrono) + hot reload y enable/disable en caliente.
+   - Módulos nativos `.jl` deshabilitados por defecto (`allow_julia_plugins = false`); solo se cargan en un `Module` aislado con `Base.invokelatest` si su hash SHA-256 coincide en tiempo constante con `allowed_sha256`.
+4. **API REST v1 Completa (`RestAPI.jl`) y Dashboard SVG (`WebUI.jl`):**
+   - CRUD completo sobre `/api/v1/` (`overview`, `decisions` paginado, `timeseries`, `analytics`, `explain`, `nodes`, `bans`, `whitelists`, `tenants`, `plugins`, `audit`, `models/retrain`), especificación **OpenAPI 3.1** (`GET /api/v1/openapi.json`) y rate limiter deslizante (`429 Too Many Requests`).
+   - SPA embebida (0 dependencias externas) con 4 gráficos SVG interactivos (`ts-chart` apilado multi-servicio, `member-donut`, `geo-chart` y `score-hist`), selector de tenant, visor de plugins y consola de auditoría.
+
+---
+
+## 10. Rendimiento y Validación
 
 En contenedor Docker aislado (`docker/run_e2e.sh`):
-- **Suite completa:** **800 / 800 tests en verde** cubriendo los 5 protocolos (`HTTP`, `SSH`, `SMTP`, `FTP`, `VPN`), modelos secuenciales `GRU`/`LSTM` (verificación de gradientes BPTT + 0 alocaciones + persistencia `MLBN2`), cluster multi-host (`1 collector + 2 agents` + HMAC-SHA256), Web UI (observabilidad + guardias `403`/`401`/Bearer), GeoIP `.mmdb`, Threat Intel CIDR, alertas Telegram/Webhooks, `mlban explain`, CrowdSec LAPI y defensas anti-envenenamiento/evasión.
-- **Latencia mediana de evaluación híbrida:** **~0.15 ms** por evaluación (`0 bytes` asignados en `anomaly_score` y en `predict_sequence_prob!`).
+- **Suite completa:** **896 / 896 tests en verde** (`1m10.2s`) cubriendo los 5 protocolos (`HTTP`, `SSH`, `SMTP`, `FTP`, `VPN`), modelos secuenciales `GRU`/`LSTM` (verificación BPTT + 0 alocaciones + persistencia `MLBN2`), cluster multi-host (`1 collector + 2 agents` + HMAC-SHA256), multi-tenancy, auditoría SHA-256/HMAC + RBAC, plugins declarativos y allowlisted `.jl`, REST API v1 / OpenAPI 3.1 / rate limiter, Dashboard SVG (4 gráficos), GeoIP `.mmdb`, Threat Intel CIDR, alertas Telegram/Webhooks, `mlban explain`, CrowdSec LAPI y defensas anti-envenenamiento/evasión.
+- **Latencia mediana de evaluación híbrida:** **0.1516 ms** por evaluación (`0 bytes` asignados en `anomaly_score` y en `predict_sequence_prob!`).

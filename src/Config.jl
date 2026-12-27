@@ -1,7 +1,8 @@
 module Config
 
+using SHA
 using TOML
-using ..Types: CIDRRange, SUPPORTED_SERVICES
+using ..Types: CIDRRange, SUPPORTED_SERVICES, DEFAULT_TENANT
 using ..ThreatIntel: IntelFeedSource, IntelPolicyConfig, default_intel_policy
 using ..Alerts: TelegramConfig, WebhookConfig, AlertsConfig, default_alerts_config
 using ..CrowdSec: CrowdSecConfig, default_crowdsec_config
@@ -10,9 +11,12 @@ export MLBanConfig, ServiceConfig, WindowsConfig, MLConfig, ActuatorConfig, Ense
        DaemonConfig, MetricsConfig, GeoIPConfig, IntelFeedSource, IntelPolicyConfig,
        TelegramConfig, WebhookConfig, AlertsConfig, CrowdSecConfig,
        ClusterConfig, WebUIConfig,
+       TenantConfig, APIKeyConfig, EnterpriseConfig, PluginsConfig,
+       hash_api_token,
        load_config, default_config, default_service_config, default_ensemble_config,
        default_metrics_config, default_geoip_config, default_intel_policy, default_alerts_config,
-       default_crowdsec_config, default_cluster_config, default_webui_config, enabled_services
+       default_crowdsec_config, default_cluster_config, default_webui_config,
+       default_enterprise_config, default_plugins_config, enabled_services
 
 struct WindowsConfig
     short_window_sec::Float64
@@ -357,6 +361,73 @@ function default_webui_config(; enabled::Bool=false)::WebUIConfig
     return WebUIConfig(enabled, "127.0.0.1", 9180, "", false, "")
 end
 
+@inline function hash_api_token(raw::AbstractString)::String
+    return bytes2hex(SHA.sha256(Vector{UInt8}(codeunits(raw))))
+end
+
+const VALID_RBAC_ROLES = (:viewer, :operator, :auditor, :admin)
+
+struct TenantConfig
+    id::String
+    display_name::String
+    enabled::Bool
+    max_bans_per_minute::Int
+    whitelist::Vector{CIDRRange}
+    services::Dict{Symbol,ServiceConfig}
+end
+
+struct APIKeyConfig
+    id::String
+    name::String
+    token_hash::String
+    role::Symbol
+    tenant_id::String
+    enabled::Bool
+end
+
+function APIKeyConfig(
+    id::AbstractString,
+    name::AbstractString;
+    token::AbstractString="",
+    token_hash::AbstractString="",
+    role::Symbol=:viewer,
+    tenant_id::AbstractString="*",
+    enabled::Bool=true,
+)
+    role in VALID_RBAC_ROLES || throw(ArgumentError("Invalid RBAC role: $role (expected one of $VALID_RBAC_ROLES)"))
+    th = !isempty(token_hash) ? lowercase(strip(String(token_hash))) : hash_api_token(token)
+    !isempty(th) || throw(ArgumentError("APIKeyConfig requires non-empty token or token_hash"))
+    tid = strip(String(tenant_id))
+    isempty(tid) && (tid = "*")
+    return APIKeyConfig(String(id), String(name), th, role, tid, enabled)
+end
+
+struct EnterpriseConfig
+    enabled::Bool
+    audit_enabled::Bool
+    audit_hmac_secret::String
+    audit_retention_days::Int
+    require_rbac::Bool
+    api_rate_limit_per_min::Int
+    api_keys::Vector{APIKeyConfig}
+end
+
+function default_enterprise_config(; enabled::Bool=false)::EnterpriseConfig
+    return EnterpriseConfig(enabled, enabled, "", 365, enabled, 120, APIKeyConfig[])
+end
+
+struct PluginsConfig
+    enabled::Bool
+    plugins_dir::String
+    allow_julia_plugins::Bool
+    allowed_sha256::Dict{String,String}
+    http_timeout_sec::Float64
+end
+
+function default_plugins_config(; enabled::Bool=false)::PluginsConfig
+    return PluginsConfig(enabled, "plugins", false, Dict{String,String}(), 2.0)
+end
+
 struct MLBanConfig
     services::Dict{Symbol,ServiceConfig}
     daemon::DaemonConfig
@@ -366,16 +437,22 @@ struct MLBanConfig
     alerts::AlertsConfig
     cluster::ClusterConfig
     webui::WebUIConfig
+    tenants::Dict{String,TenantConfig}
+    enterprise::EnterpriseConfig
+    plugins::PluginsConfig
 end
 
 MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig) =
-    MLBanConfig(services, daemon, default_metrics_config(; enabled=false), default_geoip_config(), default_intel_policy(), default_alerts_config(), default_cluster_config(), default_webui_config())
+    MLBanConfig(services, daemon, default_metrics_config(; enabled=false), default_geoip_config(), default_intel_policy(), default_alerts_config(), default_cluster_config(), default_webui_config(), Dict{String,TenantConfig}(), default_enterprise_config(), default_plugins_config())
 
 MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig, metrics::MetricsConfig) =
-    MLBanConfig(services, daemon, metrics, default_geoip_config(), default_intel_policy(), default_alerts_config(), default_cluster_config(), default_webui_config())
+    MLBanConfig(services, daemon, metrics, default_geoip_config(), default_intel_policy(), default_alerts_config(), default_cluster_config(), default_webui_config(), Dict{String,TenantConfig}(), default_enterprise_config(), default_plugins_config())
 
 MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig, metrics::MetricsConfig, geoip::GeoIPConfig, intel::IntelPolicyConfig, alerts::AlertsConfig) =
-    MLBanConfig(services, daemon, metrics, geoip, intel, alerts, default_cluster_config(), default_webui_config())
+    MLBanConfig(services, daemon, metrics, geoip, intel, alerts, default_cluster_config(), default_webui_config(), Dict{String,TenantConfig}(), default_enterprise_config(), default_plugins_config())
+
+MLBanConfig(services::Dict{Symbol,ServiceConfig}, daemon::DaemonConfig, metrics::MetricsConfig, geoip::GeoIPConfig, intel::IntelPolicyConfig, alerts::AlertsConfig, cluster::ClusterConfig, webui::WebUIConfig) =
+    MLBanConfig(services, daemon, metrics, geoip, intel, alerts, cluster, webui, Dict{String,TenantConfig}(), default_enterprise_config(), default_plugins_config())
 
 function enabled_services(cfg::MLBanConfig)::Vector{Symbol}
     out = Symbol[]
@@ -961,7 +1038,127 @@ function load_config(path::AbstractString)::MLBanConfig
         default_alerts_config()
     end
 
-    return MLBanConfig(services, daemon, metrics, geoip, intel, alerts, cluster, webui)
+    # Parse [enterprise] & [[enterprise.api_keys]]
+    e_raw = get(raw, "enterprise", nothing)
+    enterprise = if e_raw isa AbstractDict
+        ent_en = Bool(get(e_raw, "enabled", false))
+        aud_en = Bool(get(e_raw, "audit_enabled", ent_en))
+        aud_sec = strip(string(get(e_raw, "audit_hmac_secret", "")))
+        isempty(aud_sec) && (aud_sec = strip(get(ENV, "MLBAN_AUDIT_SECRET", "")))
+        aud_ret = max(1, Int(get(e_raw, "audit_retention_days", 365)))
+        req_rbac = Bool(get(e_raw, "require_rbac", ent_en))
+        rate_lim = max(0, Int(get(e_raw, "api_rate_limit_per_min", 120)))
+        akeys = APIKeyConfig[]
+        for (idx, k_item) in enumerate(get(e_raw, "api_keys", Any[]))
+            k_item isa AbstractDict || continue
+            kid = strip(string(get(k_item, "id", "key_$(idx)")))
+            kname = strip(string(get(k_item, "name", kid)))
+            raw_tok = string(get(k_item, "token", ""))
+            tok_env = strip(string(get(k_item, "token_env", "")))
+            if isempty(raw_tok) && !isempty(tok_env)
+                raw_tok = get(ENV, tok_env, "")
+            end
+            tok_hash = strip(string(get(k_item, "token_hash", "")))
+            (isempty(raw_tok) && isempty(tok_hash)) && continue
+            role_s = lowercase(strip(string(get(k_item, "role", "viewer"))))
+            role_sym = Symbol(role_s)
+            role_sym in VALID_RBAC_ROLES || throw(ArgumentError("Invalid enterprise.api_keys role '$role_s' (expected viewer|operator|auditor|admin)"))
+            ktid = strip(string(get(k_item, "tenant_id", "*")))
+            ken = Bool(get(k_item, "enabled", true))
+            push!(akeys, APIKeyConfig(kid, kname; token=raw_tok, token_hash=tok_hash, role=role_sym, tenant_id=ktid, enabled=ken))
+        end
+        EnterpriseConfig(ent_en, aud_en, aud_sec, aud_ret, req_rbac, rate_lim, akeys)
+    else
+        default_enterprise_config()
+    end
+
+    # Parse [plugins]
+    p_raw = get(raw, "plugins", nothing)
+    plugins = if p_raw isa AbstractDict
+        allow_map = Dict{String,String}()
+        raw_allow = get(p_raw, "allowed_sha256", Dict{String,Any}())
+        if raw_allow isa AbstractDict
+            for (k, v) in raw_allow
+                allow_map[strip(string(k))] = lowercase(strip(string(v)))
+            end
+        end
+        PluginsConfig(
+            Bool(get(p_raw, "enabled", false)),
+            strip(string(get(p_raw, "plugins_dir", "plugins"))),
+            Bool(get(p_raw, "allow_julia_plugins", false)),
+            allow_map,
+            max(0.2, Float64(get(p_raw, "http_timeout_sec", 2.0))),
+        )
+    else
+        default_plugins_config()
+    end
+
+    # Parse optional [tenants.<id>] multi-tenant configurations
+    tenants = Dict{String,TenantConfig}()
+    t_raw = get(raw, "tenants", nothing)
+    if t_raw isa AbstractDict
+        for (tkey, tdict) in t_raw
+            tid = lowercase(strip(string(tkey)))
+            occursin(r"^[a-z0-9][a-z0-9_-]{0,63}$", tid) ||
+                throw(ArgumentError("Invalid tenant id '$tid' (must match ^[a-z0-9][a-z0-9_-]{0,63}\$)"))
+            tdict isa AbstractDict || throw(ArgumentError("[tenants.$tkey] must be a table"))
+            t_en = Bool(get(tdict, "enabled", true))
+            t_name = strip(string(get(tdict, "display_name", tid)))
+            t_bpm = max(1, Int(get(tdict, "max_bans_per_minute", 30)))
+            t_wl = if haskey(tdict, "whitelist")
+                CIDRRange[CIDRRange(string(c)) for c in tdict["whitelist"]]
+            else
+                CIDRRange[CIDRRange("127.0.0.1/8"), CIDRRange("::1/128")]
+            end
+            t_svcs = Dict{Symbol,ServiceConfig}()
+            ts_raw = get(tdict, "services", Dict{String,Any}())
+            if ts_raw isa AbstractDict
+                for (svc_key, svc_dict) in ts_raw
+                    svc_sym = Symbol(lowercase(strip(string(svc_key))))
+                    svc_sym in SUPPORTED_SERVICES || throw(ArgumentError("Unsupported service '$svc_key' in tenant '$tid'"))
+                    svc_dict isa AbstractDict || throw(ArgumentError("[tenants.$tid.services.$svc_key] must be a table"))
+                    base_sc = default_service_config(svc_sym; enabled=true)
+                    cs0 = _merge_crowdsec(base_sc.actuator.crowdsec, root_cs_dict)
+                    cs1 = _merge_crowdsec(cs0, def_cs_dict)
+                    act0 = ActuatorConfig(
+                        base_sc.actuator.mode,
+                        "mlban-$(tid)-$(svc_sym)",
+                        t_bpm,
+                        base_sc.actuator.circuit_breaker_override_score,
+                        base_sc.actuator.ban_cooldown_sec,
+                        base_sc.actuator.unban_immunity_sec,
+                        copy(t_wl),
+                        base_sc.actuator.fail2ban_bantime_sec,
+                        cs1,
+                    )
+                    win1 = _merge_windows(base_sc.windows, def_win_dict)
+                    ml1  = _merge_ml(base_sc.ml, def_ml_dict)
+                    act1 = _merge_actuator(act0, def_act_dict)
+                    ens1 = _merge_ensemble(base_sc.ensemble, def_ens_dict)
+
+                    svc_cs_raw = get(svc_dict, "crowdsec", Dict{String,Any}())
+                    svc_cs_dict = svc_cs_raw isa AbstractDict ? svc_cs_raw : Dict{String,Any}()
+                    win2 = _merge_windows(win1, get(svc_dict, "windows", Dict{String,Any}()))
+                    ml2  = _merge_ml(ml1, get(svc_dict, "ml", Dict{String,Any}()))
+                    act2 = _merge_actuator(act1, get(svc_dict, "actuator", Dict{String,Any}()); crowdsec_dict=svc_cs_dict)
+                    ens2 = _merge_ensemble(ens1, get(svc_dict, "ensemble", Dict{String,Any}()))
+
+                    enabled = Bool(get(svc_dict, "enabled", true))
+                    paths = String[string(p) for p in get(svc_dict, "paths", String[])]
+                    j_units = String[string(u) for u in get(svc_dict, "journal_units", String[])]
+                    j_cmd = String[string(c) for c in get(svc_dict, "journal_cmd", String[])]
+                    j_kernel = Bool(get(svc_dict, "journal_kernel", false))
+                    fmt = haskey(svc_dict, "format") ? _parse_format(string(svc_dict["format"])) : base_sc.format
+                    poll_ms = Int(get(svc_dict, "poll_interval_ms", base_sc.poll_interval_ms))
+                    start_end = Bool(get(svc_dict, "start_at_end", base_sc.start_at_end))
+                    t_svcs[svc_sym] = ServiceConfig(svc_sym, enabled, paths, j_units, j_cmd, fmt, poll_ms, start_end, win2, ml2, act2, ens2, j_kernel)
+                end
+            end
+            tenants[tid] = TenantConfig(tid, t_name, t_en, t_bpm, t_wl, t_svcs)
+        end
+    end
+
+    return MLBanConfig(services, daemon, metrics, geoip, intel, alerts, cluster, webui, tenants, enterprise, plugins)
 end
 
 end # module Config

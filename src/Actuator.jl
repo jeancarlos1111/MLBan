@@ -8,7 +8,8 @@ using ..CrowdSec: CrowdSecClient, push_ban_alert!, delete_decision!, fetch_activ
 
 export BanActuator, is_whitelisted, execute_ban!, execute_unban!, active_ban_count,
        is_currently_banned, consume_pending_unban!, clear_active_ban!, is_ban_expired,
-       canonicalize_ip, ip_actuator_state, crowdsec_bantime_sec, reconcile_crowdsec_unbans!
+       canonicalize_ip, ip_actuator_state, crowdsec_bantime_sec, reconcile_crowdsec_unbans!,
+       add_whitelist_cidr!, remove_whitelist_cidr!, active_bans_list
 
 function _default_cmd_runner(args::Vector{String})::Tuple{Bool,String}
     try
@@ -122,12 +123,51 @@ end
 function is_whitelisted(act::BanActuator, ip::AbstractString)::Bool
     parsed = _validate_ip_strict(ip)
     parsed === nothing && return true
-    for cidr in act.cfg.whitelist
-        if ip_in_cidr(parsed, cidr)
-            return true
+    return lock(act.lock) do
+        for cidr in act.cfg.whitelist
+            if ip_in_cidr(parsed, cidr)
+                return true
+            end
+        end
+        return false
+    end
+end
+
+function add_whitelist_cidr!(act::BanActuator, cidr::CIDRRange)::Bool
+    return lock(act.lock) do
+        for existing in act.cfg.whitelist
+            if existing.network == cidr.network && existing.mask == cidr.mask && existing.is_v6 == cidr.is_v6
+                return false
+            end
+        end
+        push!(act.cfg.whitelist, cidr)
+        return true
+    end
+end
+
+function remove_whitelist_cidr!(act::BanActuator, cidr::CIDRRange)::Bool
+    return lock(act.lock) do
+        n_before = length(act.cfg.whitelist)
+        filter!(c -> !(c.network == cidr.network && c.mask == cidr.mask && c.is_v6 == cidr.is_v6), act.cfg.whitelist)
+        return length(act.cfg.whitelist) < n_before
+    end
+end
+
+function active_bans_list(act::BanActuator, now_ts::Float64=time())::Vector{Dict{String,Any}}
+    out = Dict{String,Any}[]
+    lock(act.lock) do
+        for (ip, exp_ts) in act.banned_until
+            if exp_ts > now_ts
+                push!(out, Dict{String,Any}(
+                    "ip" => ip,
+                    "expires_at" => exp_ts,
+                    "remaining_sec" => round(exp_ts - now_ts; digits=1),
+                ))
+            end
         end
     end
-    return false
+    sort!(out; by = d -> d["expires_at"], rev = true)
+    return out
 end
 
 function active_ban_count(act::BanActuator, now_ts::Float64=time())::Int

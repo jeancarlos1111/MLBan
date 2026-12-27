@@ -290,13 +290,22 @@ raw_cli = subprocess.check_output(["/app/bin/mlban", "metrics", "--raw"], text=T
 assert "mlban_up 1" in raw_cli
 print("Confirmed Prometheus /metrics, /healthz, and `mlban metrics --raw` OK!")
 
-# 8. Embedded Web UI observability endpoints & read-only 403 guard
-with urllib.request.urlopen("http://127.0.0.1:9180/", timeout=3) as r:
-    assert r.status == 200 and "MLBan v0.3.0" in r.read().decode("utf-8")
-with urllib.request.urlopen("http://127.0.0.1:9180/api/v1/overview", timeout=3) as r:
+# 8. Embedded Web UI v1.0.0 Dashboard, OpenAPI 3.1, Analytics, Audit Chain & Read-Only 403 guard
+with urllib.request.urlopen("http://127.0.0.1:9180/", timeout=10) as r:
+    html = r.read().decode("utf-8")
+    assert r.status == 200 and "MLBan v1.0.0" in html
+    for cid in ("ts-chart", "member-donut", "geo-chart", "score-hist"):
+        assert cid in html, f"Missing dashboard chart {cid}"
+with urllib.request.urlopen("http://127.0.0.1:9180/api/v1/openapi.json", timeout=15) as r:
+    oa = json.loads(r.read().decode("utf-8"))
+    assert r.status == 200 and oa["openapi"] == "3.1.0"
+with urllib.request.urlopen("http://127.0.0.1:9180/api/v1/analytics?window=86400", timeout=15) as r:
+    an = json.loads(r.read().decode("utf-8"))
+    assert r.status == 200 and an["ok"] is True and len(an["score_histogram"]) == 6
+with urllib.request.urlopen("http://127.0.0.1:9180/api/v1/overview", timeout=10) as r:
     ov = json.loads(r.read().decode("utf-8"))
     assert ov["ok"] is True and ov["webui_allow_actions"] is False and "vpn" in ov["services"]
-with urllib.request.urlopen(f"http://127.0.0.1:9180/api/v1/explain?ip={vpn_atk}&service=vpn", timeout=3) as r:
+with urllib.request.urlopen(f"http://127.0.0.1:9180/api/v1/explain?ip={vpn_atk}&service=vpn", timeout=10) as r:
     ex = json.loads(r.read().decode("utf-8"))
     assert ex["ok"] is True and ex["ip"] == vpn_atk
 try:
@@ -306,11 +315,19 @@ try:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    urllib.request.urlopen(req_post, timeout=3)
+    urllib.request.urlopen(req_post, timeout=10)
     raise AssertionError("Expected 403 on read-only Web UI action")
 except urllib.error.HTTPError as e:
     assert e.code == 403
-print("Confirmed Web UI (:9180) observability + read-only 403 guard OK!")
 
-print("ALL MULTI-SERVICE (HTTP + SSH + SMTP + FTP + VPN) DOCKER E2E CHECKS PASSED!")
+# 9. Verify Enterprise CLI commands (`audit-verify`, `tenants`, `plugins`)
+av = mlban("audit-verify")
+assert av["ok"] is True, f"audit-verify failed: {av}"
+tn = mlban("tenants")
+assert tn["ok"] is True and any(t["id"] == "default" for t in tn["tenants"])
+pl = mlban("plugins")
+assert pl["ok"] is True
+print("Confirmed Web UI v1.0.0 (4 charts), OpenAPI 3.1, Analytics, Audit Chain, Tenants & Plugins OK!")
+
+print("ALL MULTI-SERVICE (HTTP + SSH + SMTP + FTP + VPN) v1.0.0 DOCKER E2E CHECKS PASSED!")
 PY

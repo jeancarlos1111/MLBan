@@ -9,6 +9,7 @@ export ServiceMetricsHandles, MetricsCollector,
        register_service_metrics!, inc_metric!, record_eval_metric!, record_member_ban!,
        record_retrain_metric!, record_unban_metric!, record_backend_metric!,
        record_intel_hit!, record_alert_metric!, record_cluster_metric!,
+       record_audit_metric!, update_plugins_gauge!, record_rest_metric!,
        update_intel_entries!, update_system_gauges!, update_service_gauges!,
        render_metrics, write_textfile_atomic,
        start_metrics_server!, stop_metrics_server!
@@ -113,6 +114,9 @@ mutable struct MetricsCollector
     f_intel_hits::Prometheus.Family
     f_alerts::Prometheus.Family
     f_cluster_events::Prometheus.Family
+    audit_entries::Prometheus.Counter
+    plugins_loaded::Prometheus.Gauge
+    f_rest_requests::Prometheus.Family
     # Per-service handles
     services::Dict{Symbol,ServiceMetricsHandles}
     # Embedded lightweight HTTP server
@@ -186,6 +190,9 @@ function MetricsCollector(cfg::MetricsConfig)
     f_intel_hits      = Prometheus.Family{Prometheus.Counter}("mlban_intel_hits_total", "GeoIP and Threat Intel policy hits", (:service, :policy); registry=reg)
     f_alerts          = Prometheus.Family{Prometheus.Counter}("mlban_alerts_total", "Alerts processed by channel and status", (:channel, :status); registry=reg)
     f_cluster_events  = Prometheus.Family{Prometheus.Counter}("mlban_cluster_events_total", "Multi-host cluster sync and policy application counters", (:kind, :status); registry=reg)
+    audit_entries     = Prometheus.Counter("mlban_audit_entries_total", "Total tamper-evident enterprise audit records appended"; registry=reg)
+    plugins_loaded    = Prometheus.Gauge("mlban_plugins_loaded", "Number of community plugins currently loaded"; registry=reg)
+    f_rest_requests   = Prometheus.Family{Prometheus.Counter}("mlban_rest_requests_total", "REST API v1 requests grouped by HTTP status code", (:status,); registry=reg)
 
     return MetricsCollector(
         cfg, reg,
@@ -196,6 +203,7 @@ function MetricsCollector(cfg::MetricsConfig)
         f_retrains, f_retrain_dur, f_feedback, f_active_bans, f_unbans, f_f2b_errors,
         f_cs_decisions, f_cs_errors,
         f_intel_entries, f_intel_hits, f_alerts, f_cluster_events,
+        audit_entries, plugins_loaded, f_rest_requests,
         Dict{Symbol,ServiceMetricsHandles}(),
         nothing, 0, Ref(false), nothing, ReentrantLock(),
     )
@@ -301,6 +309,15 @@ end
 
 function record_cluster_metric!(mc::MetricsCollector, kind::Symbol, status::Symbol)
     Prometheus.inc(Prometheus.labels(mc.f_cluster_events, (kind=String(kind), status=String(status))))
+    return nothing
+end
+
+@inline record_audit_metric!(mc::MetricsCollector) = Prometheus.inc(mc.audit_entries)
+
+@inline update_plugins_gauge!(mc::MetricsCollector, count::Int) = Prometheus.set(mc.plugins_loaded, count)
+
+function record_rest_metric!(mc::MetricsCollector, status_code::Int)
+    Prometheus.inc(Prometheus.labels(mc.f_rest_requests, (status=string(status_code),)))
     return nothing
 end
 

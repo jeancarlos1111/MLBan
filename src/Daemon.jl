@@ -2,12 +2,12 @@ module Daemon
 
 using Logging
 using ..Types: LogEntry, SSHEvent, SMTPEvent, FTPEvent, VPNEvent, ServiceEvent, FeatureVector, Decision,
-               NUM_FEATURES, SEQ_DIM, ZERO_ROBUST, ZERO_SUBNET, IPIntelContext, EMPTY_INTEL
+               NUM_FEATURES, SEQ_DIM, DEFAULT_TENANT, ZERO_ROBUST, ZERO_SUBNET, IPIntelContext, EMPTY_INTEL, CIDRRange
 using ..GeoIP: GeoIPResolver, lookup_geoip, reload_geoip!
 using ..ThreatIntel: ThreatIntelStore, load_intel_feeds!, evaluate_intel, feed_entry_counts
 using ..Alerts: AlertManager, AlertEvent, start_alerts!, stop_alerts!, enqueue_alert!, send_test_alert!
 using ..CrowdSec: check_lapi_status!, resolve_crowdsec_credentials
-using ..Config: MLBanConfig, ServiceConfig, enabled_services
+using ..Config: MLBanConfig, ServiceConfig, TenantConfig, enabled_services
 using ..Tailer: LogTailer, tail_loop!, JournalTailer, journal_loop!, stop_journal_tailer!
 using ..Parser: parse_service_line
 using ..Features: SlidingWindowStore, ingest!, extract_features, extract_all, extract_event_sequence!,
@@ -20,20 +20,29 @@ using ..HybridEngine: HybridDetector, evaluate_ip!, inspect_ip, retrain_hybrid!,
                       engine_mode, purge_ip!, normal_buffer_stats
 using ..Storage: SQLiteStore, open_store, close_store!, record_decision!, record_feedback_for_ip!,
                  fetch_feedback_rows, fetch_feedback_sequences, fetch_attack_canary, fetch_recent_decisions,
-                 fetch_ip_history, record_model_run!, feedback_counts, last_ban_timestamp, services_with_decisions,
-                 fetch_cluster_nodes, fetch_decisions_timeseries, fetch_observability_summary
+                 count_decisions, fetch_ip_history, record_model_run!, feedback_counts, last_ban_timestamp,
+                 services_with_decisions, fetch_cluster_nodes, fetch_decisions_timeseries,
+                 fetch_observability_summary, fetch_score_histogram,
+                 upsert_tenant!, fetch_tenants, delete_tenant!,
+                 add_whitelist_entry!, fetch_whitelist_entries, delete_whitelist_entry!
 using ..Actuator: BanActuator, execute_ban!, execute_unban!, active_ban_count, is_currently_banned,
                   consume_pending_unban!, clear_active_ban!, is_ban_expired, canonicalize_ip,
-                  ip_actuator_state, reconcile_crowdsec_unbans!
+                  ip_actuator_state, reconcile_crowdsec_unbans!,
+                  add_whitelist_cidr!, remove_whitelist_cidr!, active_bans_list
 using ..ControlSocket: ControlServer, start_control_server!, stop_control_server!
 using ..Metrics: MetricsCollector, ServiceMetricsHandles, register_service_metrics!, inc_metric!,
                  record_eval_metric!, record_member_ban!, record_retrain_metric!, record_unban_metric!,
                  record_backend_metric!, record_intel_hit!, record_alert_metric!, record_cluster_metric!,
+                 record_audit_metric!, update_plugins_gauge!, record_rest_metric!,
                  update_intel_entries!, update_system_gauges!, update_service_gauges!, render_metrics,
                  write_textfile_atomic, start_metrics_server!, stop_metrics_server!
 using ..Cluster: ClusterManager, start_cluster!, stop_cluster!, enqueue_cluster_decision!,
                  enqueue_cluster_feedback!, publish_global_policy!, sync_agent_once!,
                  handle_cluster_http_request!, cluster_status_dict
+using ..Audit: AuditLogger, record_audit!, fetch_audit_entries, verify_audit_chain
+using ..Plugins: PluginManager, load_plugins!, reload_plugins!, list_plugins, set_plugin_enabled!,
+                 run_parser_plugins, run_enricher_plugins, run_actuator_plugins
+using ..RestAPI: RestRouter, handle_rest_request!
 using ..WebUI: WebUIServer, start_webui_server!, stop_webui_server!
 
 export ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_line!,
@@ -41,6 +50,7 @@ export ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_li
 
 mutable struct ServicePipeline
     name::Symbol
+    tenant_id::String
     cfg::ServiceConfig
     file_tailers::Vector{LogTailer}
     journal_tailer::Union{JournalTailer,Nothing}
@@ -60,9 +70,11 @@ function ServicePipeline(
     sc::ServiceConfig,
     model_dir::AbstractString,
     metrics_handles::ServiceMetricsHandles;
+    tenant_id::AbstractString=DEFAULT_TENANT,
     cmd_runner::Union{Function,Nothing}=nothing,
     crowdsec_http_request::Union{Function,Nothing}=nothing,
 )
+    tid = isempty(strip(tenant_id)) ? DEFAULT_TENANT : lowercase(strip(String(tenant_id)))
     ftailers = [LogTailer(p; poll_interval_ms=sc.poll_interval_ms, start_at_end=sc.start_at_end) for p in sc.paths]
     jtailer = if !isempty(sc.journal_units) || !isempty(sc.journal_cmd) || sc.journal_kernel
         JournalTailer(sc.journal_units; custom_cmd=sc.journal_cmd, kernel=sc.journal_kernel, start_at_end=sc.start_at_end)
@@ -78,18 +90,20 @@ function ServicePipeline(
         BanActuator(sc.actuator; cmd_runner=cmd_runner, crowdsec_http_request=crowdsec_http_request)
     end
 
-    mpath = joinpath(model_dir, "hybrid_$(sc.name).jls")
+    mfile = tid == DEFAULT_TENANT ? "hybrid_$(sc.name).jls" : "hybrid_$(tid)_$(sc.name).jls"
+    mpath = joinpath(model_dir, mfile)
     if load_engine!(engine, mpath)
-        @info "Loaded persisted MLBan model" service=sc.name path=mpath mode=engine_mode(engine)
+        @info "Loaded persisted MLBan model" tenant=tid service=sc.name path=mpath mode=engine_mode(engine)
     end
     seq_buf = zeros(Float32, SEQ_DIM, sc.ensemble.seq_len)
-    return ServicePipeline(sc.name, sc, ftailers, jtailer, windows, subnets, engine, actuator, metrics_handles, seq_buf, 0, 0, 0, ReentrantLock())
+    return ServicePipeline(sc.name, tid, sc, ftailers, jtailer, windows, subnets, engine, actuator, metrics_handles, seq_buf, 0, 0, 0, ReentrantLock())
 end
 
 mutable struct MLBanDaemon
     cfg::MLBanConfig
     service_order::Vector{Symbol}
     pipelines::Dict{Symbol,ServicePipeline}
+    tenant_pipelines::Dict{Tuple{String,Symbol},ServicePipeline}
     storage::SQLiteStore
     control::ControlServer
     metrics::MetricsCollector
@@ -97,6 +111,9 @@ mutable struct MLBanDaemon
     intel::ThreatIntelStore
     alerts::AlertManager
     cluster::ClusterManager
+    audit::AuditLogger
+    plugins::PluginManager
+    rest::RestRouter
     webui::WebUIServer
     running::Ref{Bool}
     tasks::Vector{Task}
@@ -110,27 +127,81 @@ function MLBanDaemon(
     alert_http_post::Union{Function,Nothing}=nothing,
     intel_downloader::Union{Function,Nothing}=nothing,
     cluster_http_post::Union{Function,Nothing}=nothing,
+    plugin_http_get::Union{Function,Nothing}=nothing,
+    plugin_http_post::Union{Function,Nothing}=nothing,
 )
     svcs = enabled_services(cfg)
     metrics = MetricsCollector(cfg.metrics)
     pipelines = Dict{Symbol,ServicePipeline}()
+    tenant_pipelines = Dict{Tuple{String,Symbol},ServicePipeline}()
     for svc in svcs
         h = register_service_metrics!(metrics, svc)
-        pipelines[svc] = ServicePipeline(
+        p = ServicePipeline(
             cfg.services[svc],
             cfg.daemon.model_dir,
             h;
+            tenant_id=DEFAULT_TENANT,
             cmd_runner=cmd_runner,
             crowdsec_http_request=crowdsec_http_request,
         )
+        pipelines[svc] = p
+        tenant_pipelines[(DEFAULT_TENANT, svc)] = p
     end
+
     storage = open_store(cfg.daemon.db_path)
+
+    # Instantiate additional configured tenants (isolated pipelines & models)
+    for (tid, tcfg) in cfg.tenants
+        tcfg.enabled || continue
+        upsert_tenant!(storage, tid, tcfg.display_name; enabled=tcfg.enabled)
+        for (svc, sc) in tcfg.services
+            sc.enabled || continue
+            h = haskey(metrics.services, svc) ? metrics.services[svc] : register_service_metrics!(metrics, svc)
+            tenant_pipelines[(tid, svc)] = ServicePipeline(
+                sc,
+                cfg.daemon.model_dir,
+                h;
+                tenant_id=tid,
+                cmd_runner=cmd_runner,
+                crowdsec_http_request=crowdsec_http_request,
+            )
+        end
+    end
+
+    # Restore persisted dynamic whitelists into actuators
+    for entry in fetch_whitelist_entries(storage)
+        etid = string(entry["tenant_id"])
+        ecidr = try
+            CIDRRange(string(entry["cidr"]))
+        catch
+            continue
+        end
+        for ((pt, _), p) in tenant_pipelines
+            pt == etid && add_whitelist_cidr!(p.actuator, ecidr)
+        end
+    end
+
     control = ControlServer(cfg.daemon.socket_path)
     geoip = GeoIPResolver(; enabled=cfg.geoip.enabled, country_db_path=cfg.geoip.country_db_path, asn_db_path=cfg.geoip.asn_db_path)
     intel = intel_downloader === nothing ? ThreatIntelStore(cfg.intel) : ThreatIntelStore(cfg.intel; downloader=intel_downloader)
     update_intel_entries!(metrics, feed_entry_counts(intel))
     on_alert_metric = (ch, st) -> record_alert_metric!(metrics, ch, st)
     alerts = alert_http_post === nothing ? AlertManager(cfg.alerts; on_metric=on_alert_metric) : AlertManager(cfg.alerts; http_post=alert_http_post, on_metric=on_alert_metric)
+
+    audit = AuditLogger(storage, cfg.enterprise; on_metric = () -> record_audit_metric!(metrics))
+    plugins = if plugin_http_get !== nothing && plugin_http_post !== nothing
+        PluginManager(cfg.plugins; http_get=plugin_http_get, http_post=plugin_http_post)
+    elseif plugin_http_get !== nothing
+        PluginManager(cfg.plugins; http_get=plugin_http_get)
+    elseif plugin_http_post !== nothing
+        PluginManager(cfg.plugins; http_post=plugin_http_post)
+    else
+        PluginManager(cfg.plugins)
+    end
+    if cfg.plugins.enabled
+        loaded = load_plugins!(plugins)
+        update_plugins_gauge!(metrics, length(loaded))
+    end
 
     d_ref = Ref{Union{MLBanDaemon,Nothing}}(nothing)
     on_cl_metric = (k, st) -> record_cluster_metric!(metrics, k, st)
@@ -146,38 +217,148 @@ function MLBanDaemon(
     cluster_mount = (cfg.cluster.enabled && cfg.cluster.role === :collector) ?
         ((m, p, h, b) -> handle_cluster_http_request!(cluster, m, p, h, b)) : nothing
 
-    webui = WebUIServer(
-        cfg.webui;
-        overview_fn = () -> begin
+    rest = RestRouter(
+        cfg.enterprise, cfg.webui, audit;
+        overview_fn = tid -> begin
             dm = d_ref[]::MLBanDaemon
-            st = handle_control_command!(dm, Dict{String,Any}("cmd" => "status"))
-            st["observability"] = fetch_observability_summary(dm.storage)
+            st = handle_control_command!(dm, Dict{String,Any}("cmd" => "status", "tenant" => tid))
+            tfilt = tid == "*" ? nothing : tid
+            st["observability"] = fetch_observability_summary(dm.storage; tenant_id=tfilt)
             st
         end,
-        decisions_fn = (svc_s, nid, act, lim) -> begin
+        decisions_fn = (svc_s, nid, act, tid, lim, off) -> begin
             dm = d_ref[]::MLBanDaemon
             svc_sym = isempty(strip(svc_s)) ? nothing : Symbol(lowercase(strip(svc_s)))
-            fetch_recent_decisions(dm.storage; service=svc_sym, node_id=nid, action=act, limit=lim)
+            tfilt = tid == "*" ? nothing : tid
+            rows = fetch_recent_decisions(dm.storage; service=svc_sym, node_id=nid, action=act, tenant_id=tfilt, limit=lim, offset=off)
+            tot = count_decisions(dm.storage; service=svc_sym, node_id=nid, action=act, tenant_id=tfilt)
+            (rows, tot)
         end,
-        timeseries_fn = (win, svc_s) -> begin
+        timeseries_fn = (win, bsec, svc_s, tid) -> begin
             dm = d_ref[]::MLBanDaemon
             svc_sym = isempty(strip(svc_s)) ? nothing : Symbol(lowercase(strip(svc_s)))
-            fetch_decisions_timeseries(dm.storage; window_sec=win, service=svc_sym)
+            tfilt = tid == "*" ? nothing : tid
+            fetch_decisions_timeseries(dm.storage; window_sec=win, bucket_sec=bsec, service=svc_sym, tenant_id=tfilt)
         end,
-        explain_fn = (ip, svc_s) -> handle_control_command!(d_ref[]::MLBanDaemon, Dict{String,Any}("cmd" => "explain", "ip" => ip, "service" => svc_s)),
+        analytics_fn = (win, tid) -> begin
+            dm = d_ref[]::MLBanDaemon
+            tfilt = tid == "*" ? nothing : tid
+            bsec = win <= 3600.0 ? 60.0 : (win <= 86400.0 ? 300.0 : 3600.0)
+            Dict{String,Any}(
+                "summary" => fetch_observability_summary(dm.storage; window_sec=win, tenant_id=tfilt),
+                "score_histogram" => fetch_score_histogram(dm.storage; window_sec=win, tenant_id=tfilt),
+                "timeseries" => fetch_decisions_timeseries(dm.storage; window_sec=win, bucket_sec=bsec, tenant_id=tfilt),
+            )
+        end,
+        explain_fn = (ip, svc_s, tid) -> handle_control_command!(d_ref[]::MLBanDaemon, Dict{String,Any}("cmd" => "explain", "ip" => ip, "service" => svc_s, "tenant" => tid)),
         nodes_fn = () -> fetch_cluster_nodes(storage),
-        action_fn = (act, body) -> begin
+        bans_list_fn = (tid, svc_s) -> begin
             dm = d_ref[]::MLBanDaemon
-            req = Dict{String,Any}("cmd" => act)
-            for (k, v) in body
-                req[string(k)] = v
+            out = Dict{String,Any}[]
+            svc_filt = isempty(strip(svc_s)) ? nothing : Symbol(lowercase(strip(svc_s)))
+            for ((pt, ps), p) in dm.tenant_pipelines
+                (tid != "*" && pt != tid) && continue
+                (svc_filt !== nothing && ps !== svc_filt) && continue
+                for b in active_bans_list(p.actuator)
+                    b["tenant_id"] = pt
+                    b["service"] = String(ps)
+                    push!(out, b)
+                end
             end
-            handle_control_command!(dm, req)
+            out
         end,
-        cluster_fn = cluster_mount,
+        ban_fn = (obj, tid) -> begin
+            dm = d_ref[]::MLBanDaemon
+            handle_control_command!(dm, Dict{String,Any}(
+                "cmd" => "ban",
+                "ip" => string(get(obj, "ip", "")),
+                "service" => string(get(obj, "service", "http")),
+                "tenant" => tid,
+                "global" => Bool(get(obj, "global", false)),
+            ))
+        end,
+        unban_fn = (ip, svc_s, tid, is_glob) -> begin
+            dm = d_ref[]::MLBanDaemon
+            handle_control_command!(dm, Dict{String,Any}(
+                "cmd" => "unban",
+                "ip" => ip,
+                "service" => svc_s,
+                "tenant" => tid,
+                "global" => is_glob,
+            ))
+        end,
+        retrain_fn = (svc_s, tid, force) -> begin
+            dm = d_ref[]::MLBanDaemon
+            handle_control_command!(dm, Dict{String,Any}(
+                "cmd" => "retrain",
+                "service" => svc_s,
+                "tenant" => tid,
+                "force" => force,
+            ))
+        end,
+        whitelists_list_fn = tid -> fetch_whitelist_entries(storage; tenant_id=tid),
+        whitelist_add_fn = (tid, cidr_s, comment) -> begin
+            dm = d_ref[]::MLBanDaemon
+            cidr_obj = try
+                CIDRRange(cidr_s)
+            catch e
+                return Dict{String,Any}("ok" => false, "error" => "invalid_cidr: $(sprint(showerror, e))")
+            end
+            eid = add_whitelist_entry!(dm.storage, tid, cidr_s; comment=comment)
+            for ((pt, _), p) in dm.tenant_pipelines
+                pt == tid && add_whitelist_cidr!(p.actuator, cidr_obj)
+            end
+            Dict{String,Any}("ok" => true, "id" => eid, "tenant_id" => tid, "cidr" => cidr_s)
+        end,
+        whitelist_del_fn = (eid, tid) -> begin
+            dm = d_ref[]::MLBanDaemon
+            removed = delete_whitelist_entry!(dm.storage, eid; tenant_id=tid)
+            removed === nothing && return Dict{String,Any}("ok" => false, "error" => "whitelist_entry_not_found")
+            rtid, rcidr = removed
+            try
+                cobj = CIDRRange(rcidr)
+                for ((pt, _), p) in dm.tenant_pipelines
+                    pt == rtid && remove_whitelist_cidr!(p.actuator, cobj)
+                end
+            catch
+            end
+            Dict{String,Any}("ok" => true, "deleted_id" => eid, "tenant_id" => rtid, "cidr" => rcidr)
+        end,
+        tenants_list_fn = scope -> fetch_tenants(storage; tenant_id=scope),
+        tenant_create_fn = obj -> begin
+            tid = lowercase(strip(string(get(obj, "id", ""))))
+            if !occursin(r"^[a-z0-9][a-z0-9_-]{0,63}$", tid)
+                return Dict{String,Any}("ok" => false, "error" => "invalid_tenant_id")
+            end
+            dname = strip(string(get(obj, "display_name", tid)))
+            upsert_tenant!(storage, tid, dname; enabled=Bool(get(obj, "enabled", true)))
+            Dict{String,Any}("ok" => true, "id" => tid, "display_name" => dname)
+        end,
+        tenant_delete_fn = tid -> begin
+            ok = delete_tenant!(storage, tid)
+            ok ? Dict{String,Any}("ok" => true, "deleted" => tid) :
+                 Dict{String,Any}("ok" => false, "error" => tid == DEFAULT_TENANT ? "cannot_delete_default_tenant" : "tenant_not_found")
+        end,
+        plugins_list_fn = () -> list_plugins(plugins),
+        plugins_reload_fn = () -> begin
+            ld = reload_plugins!(plugins)
+            update_plugins_gauge!(metrics, length(ld))
+            Dict{String,Any}("ok" => true, "count" => length(ld), "plugins" => list_plugins(plugins))
+        end,
+        plugins_toggle_fn = (name, en) -> begin
+            ok, msg = set_plugin_enabled!(plugins, name, en)
+            Dict{String,Any}("ok" => ok, "name" => name, "message" => msg)
+        end,
+        on_metric = code -> record_rest_metric!(metrics, code),
     )
 
-    d = MLBanDaemon(cfg, svcs, pipelines, storage, control, metrics, geoip, intel, alerts, cluster, webui, Ref(false), Task[], 0.0)
+    webui = WebUIServer(
+        cfg.webui;
+        cluster_fn = cluster_mount,
+        rest_fn = (m, p, params, hdrs, body, rip) -> handle_rest_request!(rest, m, p, params, hdrs, body, rip),
+    )
+
+    d = MLBanDaemon(cfg, svcs, pipelines, tenant_pipelines, storage, control, metrics, geoip, intel, alerts, cluster, audit, plugins, rest, webui, Ref(false), Task[], 0.0)
     d_ref[] = d
     return d
 end
@@ -217,23 +398,39 @@ function _apply_cluster_policy!(d::MLBanDaemon, pol::AbstractDict)::Bool
     return false
 end
 
-function _model_snapshot_path(d::MLBanDaemon, svc::Symbol)::String
-    return joinpath(d.cfg.daemon.model_dir, "hybrid_$(svc).jls")
+function _model_snapshot_path(d::MLBanDaemon, svc::Symbol; tenant_id::AbstractString=DEFAULT_TENANT)::String
+    tid = isempty(strip(tenant_id)) ? DEFAULT_TENANT : lowercase(strip(String(tenant_id)))
+    mfile = tid == DEFAULT_TENANT ? "hybrid_$(svc).jls" : "hybrid_$(tid)_$(svc).jls"
+    return joinpath(d.cfg.daemon.model_dir, mfile)
 end
 
 @inline function _event_ip_ts(ev::ServiceEvent)::Tuple{String,Float64}
     return (ev.ip, ev.timestamp)
 end
 
+function _resolve_pipeline(d::MLBanDaemon, tenant_id::AbstractString, service::Symbol)::Union{ServicePipeline,Nothing}
+    tid = isempty(strip(tenant_id)) || strip(tenant_id) == "*" ? DEFAULT_TENANT : lowercase(strip(String(tenant_id)))
+    return get(d.tenant_pipelines, (tid, service), nothing)
+end
+
 """
-Process a single raw log line through a specific `service` pipeline
-(`Parser` -> `Features` -> `HybridEngine` -> `Actuator` -> `SQLite`).
+Process a single raw log line through a specific `(tenant_id, service)` pipeline
+(`Parser` [+ parser plugins] -> `Features` -> `HybridEngine` -> `Actuator` [+ actuator plugins] -> `SQLite`).
 """
-function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString)::Union{Decision,Nothing}
-    pipe = get(d.pipelines, service, nothing)
+function process_log_line!(
+    d::MLBanDaemon,
+    service::Symbol,
+    line::AbstractString;
+    tenant_id::AbstractString=DEFAULT_TENANT,
+)::Union{Decision,Nothing}
+    pipe = _resolve_pipeline(d, tenant_id, service)
     pipe === nothing && return nothing
 
     ev, ignored = parse_service_line(line; format=pipe.cfg.format)
+    if ev === nothing && !ignored
+        pev = run_parser_plugins(d.plugins, service, line)
+        pev !== nothing && (ev = pev)
+    end
     if ev === nothing
         if ignored
             pipe.ignored_lines += 1
@@ -250,6 +447,15 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
     is_bad = event_is_bad(ev)
 
     intel_ctx = evaluate_intel(d.geoip, d.intel, ip; is_bad_event=is_bad)
+    penrich = run_enricher_plugins(d.plugins, service, ip, is_bad)
+    if penrich.score_boost > 0.0f0 || penrich.force_ban || !isempty(penrich.tags)
+        feeds = vcat(intel_ctx.feeds, penrich.tags)
+        boost = clamp(intel_ctx.score_boost + penrich.score_boost, 0.0f0, 1.0f0)
+        fban = intel_ctx.force_ban || penrich.force_ban
+        pmem = fban ? (intel_ctx.policy_member === :none ? :intel : intel_ctx.policy_member) : intel_ctx.policy_member
+        preason = isempty(intel_ctx.policy_reason) ? "plugin_enricher($(join(penrich.tags, ",")))" : intel_ctx.policy_reason
+        intel_ctx = IPIntelContext(intel_ctx.country, intel_ctx.asn, intel_ctx.as_org, feeds, boost, fban, pmem, preason)
+    end
     if intel_ctx.policy_member !== :none
         record_intel_hit!(d.metrics, pipe.name, intel_ctx.policy_member)
     end
@@ -282,11 +488,17 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
         rs = ZERO_ROBUST
     end
 
-    dec = evaluate_ip!(
+    dec_raw = evaluate_ip!(
         pipe.engine, ip, fv, ts;
         flash_crowd=flash, robust=rs, subnet=ss, intel=intel_ctx,
         seq_buf=seq_len >= 4 ? pipe.seq_buf : nothing,
         seq_len=seq_len,
+    )
+    dec = pipe.tenant_id == DEFAULT_TENANT ? dec_raw : Decision(
+        dec_raw.service, dec_raw.ip, dec_raw.timestamp, dec_raw.score_if, dec_raw.score_sup,
+        dec_raw.score_final, dec_raw.threshold_used, dec_raw.action, dec_raw.reason,
+        dec_raw.features, dec_raw.robust, dec_raw.member, dec_raw.country, dec_raw.asn,
+        dec_raw.intel_feeds, dec_raw.score_seq, d.cfg.cluster.node_id, pipe.tenant_id,
     )
     eval_dur = (time_ns() - t0_ns) * 1e-9
     if dec.reason == "warming_up_outlier_skipped"
@@ -306,9 +518,10 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
                 final_dec = execute_ban!(pipe.actuator, dec; subnet_cidr=cidr, on_backend_event=on_be)
                 record_eval_metric!(pipe.metrics, final_dec.action, eval_dur, final_dec.score_final)
                 if final_dec.action in (:ban, :dry_ban, :circuit_break)
-                    record_decision!(d.storage, final_dec; seq_json=seq_json, node_id=d.cfg.cluster.node_id)
+                    record_decision!(d.storage, final_dec; seq_json=seq_json, node_id=d.cfg.cluster.node_id, tenant_id=pipe.tenant_id)
                     enqueue_cluster_decision!(d.cluster, final_dec; seq_json=seq_json)
                     enqueue_alert!(d.alerts, AlertEvent(final_dec, pipe.cfg.actuator.jail_name))
+                    run_actuator_plugins(d.plugins, :ban, final_dec)
                 end
             end
             return dec
@@ -316,9 +529,10 @@ function process_log_line!(d::MLBanDaemon, service::Symbol, line::AbstractString
             final_dec = execute_ban!(pipe.actuator, dec; subnet_cidr=cidr, on_backend_event=on_be)
             record_eval_metric!(pipe.metrics, final_dec.action, eval_dur, final_dec.score_final)
             if final_dec.action in (:ban, :dry_ban, :circuit_break)
-                record_decision!(d.storage, final_dec; seq_json=seq_json, node_id=d.cfg.cluster.node_id)
+                record_decision!(d.storage, final_dec; seq_json=seq_json, node_id=d.cfg.cluster.node_id, tenant_id=pipe.tenant_id)
                 enqueue_cluster_decision!(d.cluster, final_dec; seq_json=seq_json)
                 enqueue_alert!(d.alerts, AlertEvent(final_dec, pipe.cfg.actuator.jail_name))
+                run_actuator_plugins(d.plugins, :ban, final_dec)
             end
             return final_dec
         end
@@ -506,7 +720,7 @@ function _explain_service_ip(d::MLBanDaemon, pipe::ServicePipeline, canon_ip::Ab
         ("err_4xx_long", "distinct_404_long", "err_5xx_slow_long", "bad_per_min_long")
     end
 
-    hist = fetch_ip_history(d.storage, canon_ip; service=pipe.name, limit=10)
+    hist = fetch_ip_history(d.storage, canon_ip; service=pipe.name, tenant_id=pipe.tenant_id, limit=10)
     return Dict{String,Any}(
         "service" => String(pipe.name),
         "engine_mode" => String(engine_mode(pipe.engine)),
@@ -608,26 +822,28 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
         canon_ip = canonicalize_ip(ip)
         canon_ip === nothing && return Dict{String,Any}("ok" => false, "error" => "invalid IP address: $ip")
 
+        tid = lowercase(strip(string(get(req, "tenant", DEFAULT_TENANT))))
+        (isempty(tid) || tid == "*") && (tid = DEFAULT_TENANT)
         ok_s, svc_filter, err_s = _resolve_service_arg(d, get(req, "service", nothing); allow_all=true)
         !ok_s && return Dict{String,Any}("ok" => false, "error" => err_s)
         now_ts = Float64(get(req, "now_ts", time()))
 
+        avail_svcs = tid == DEFAULT_TENANT ? d.service_order : Symbol[s for ((t, s), _) in d.tenant_pipelines if t == tid]
         target_svcs = if svc_filter !== nothing
             [svc_filter]
         else
-            # Unban across services where IP is currently banned or had recorded decisions;
-            # if none, apply immunity across all enabled services.
-            active_hits = Symbol[s for s in d.service_order if is_currently_banned(d.pipelines[s].actuator, canon_ip, now_ts)]
-            db_hits = Symbol[s for s in services_with_decisions(d.storage, canon_ip) if haskey(d.pipelines, s)]
+            active_hits = Symbol[s for s in avail_svcs if haskey(d.tenant_pipelines, (tid, s)) && is_currently_banned(d.tenant_pipelines[(tid, s)].actuator, canon_ip, now_ts)]
+            db_hits = Symbol[s for s in services_with_decisions(d.storage, canon_ip; tenant_id=tid) if haskey(d.tenant_pipelines, (tid, s))]
             combined = unique(vcat(active_hits, db_hits))
-            isempty(combined) ? copy(d.service_order) : combined
+            isempty(combined) ? copy(avail_svcs) : combined
         end
 
         total_fb = 0
         unbanned_svcs = String[]
         msgs = String[]
         for s in target_svcs
-            pipe = d.pipelines[s]
+            pipe = get(d.tenant_pipelines, (tid, s), nothing)
+            pipe === nothing && continue
             ok, msg = execute_unban!(pipe.actuator, canon_ip; invoke_fail2ban=true, now_ts=now_ts)
             if ok
                 record_unban_metric!(pipe.metrics, :admin)
@@ -636,7 +852,7 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
                 fallback_fv = lock(pipe.lock) do
                     extract_features(pipe.windows, canon_ip, now_ts)
                 end
-                total_fb += record_feedback_for_ip!(d.storage, s, canon_ip, 0, "admin_unban"; fallback_fv=fallback_fv, now_ts=now_ts, node_id=d.cfg.cluster.node_id)
+                total_fb += record_feedback_for_ip!(d.storage, s, canon_ip, 0, "admin_unban"; fallback_fv=fallback_fv, now_ts=now_ts, node_id=d.cfg.cluster.node_id, tenant_id=tid)
                 enqueue_cluster_feedback!(d.cluster, s, canon_ip, 0, "admin_unban", fallback_fv; now_ts=now_ts)
                 if Bool(get(req, "global", false)) && d.cfg.cluster.enabled && d.cfg.cluster.role === :collector
                     publish_global_policy!(d.cluster, "global_unban", s, canon_ip, 0.0, "collector_admin_unban"; now_ts=now_ts)
@@ -646,6 +862,7 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
 
         return Dict{String,Any}(
             "ok" => true,
+            "tenant_id" => tid,
             "ip" => canon_ip,
             "services" => unbanned_svcs,
             "message" => join(msgs, "; "),
@@ -708,25 +925,31 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
 
         ok_s, svc_sym, err_s = _resolve_service_arg(d, get(req, "service", nothing); allow_all=false)
         !ok_s && return Dict{String,Any}("ok" => false, "error" => err_s)
-        pipe = d.pipelines[svc_sym::Symbol]
+        tid = lowercase(strip(string(get(req, "tenant", DEFAULT_TENANT))))
+        (isempty(tid) || tid == "*") && (tid = DEFAULT_TENANT)
+        pipe = get(d.tenant_pipelines, (tid, svc_sym::Symbol), nothing)
+        pipe === nothing && return Dict{String,Any}("ok" => false, "error" => "unknown tenant/service: $(tid)/$(svc_sym)")
         now_ts = Float64(get(req, "now_ts", time()))
 
         fv = lock(pipe.lock) do
             something(extract_features(pipe.windows, canon_ip, now_ts), ntuple(_ -> 0.0f0, NUM_FEATURES))
         end
-        dec = Decision(pipe.name, canon_ip, now_ts, 1.0f0, 1.0f0, 1.0f0, pipe.cfg.ml.ban_threshold, :ban, "manual_admin_ban", fv)
+        dec = Decision(pipe.name, canon_ip, now_ts, 1.0f0, 1.0f0, 1.0f0, pipe.cfg.ml.ban_threshold, :ban, "manual_admin_ban", fv, ZERO_ROBUST, :manual, "", UInt32(0), "", NaN32, d.cfg.cluster.node_id, tid)
         final_dec = execute_ban!(pipe.actuator, dec; force=true, on_backend_event = ev_sym -> record_backend_metric!(pipe.metrics, ev_sym))
         record_member_ban!(pipe.metrics, :manual)
         purge_ip!(pipe.engine, canon_ip)
-        did = record_decision!(d.storage, final_dec; node_id=d.cfg.cluster.node_id)
-        record_feedback_for_ip!(d.storage, pipe.name, canon_ip, 1, "admin_ban"; fallback_fv=fv, max_decisions=1, now_ts=now_ts, node_id=d.cfg.cluster.node_id)
+        did = record_decision!(d.storage, final_dec; node_id=d.cfg.cluster.node_id, tenant_id=tid)
+        record_feedback_for_ip!(d.storage, pipe.name, canon_ip, 1, "admin_ban"; fallback_fv=fv, max_decisions=1, now_ts=now_ts, node_id=d.cfg.cluster.node_id, tenant_id=tid)
         enqueue_cluster_decision!(d.cluster, final_dec)
         enqueue_cluster_feedback!(d.cluster, pipe.name, canon_ip, 1, "admin_ban", fv; now_ts=now_ts)
+        run_actuator_plugins(d.plugins, :ban, final_dec)
+        record_audit!(d.audit, "cli", :admin, "ban", "bans", canon_ip, "ok"; tenant_id=tid, details=Dict("service" => String(pipe.name)))
         if Bool(get(req, "global", false)) && d.cfg.cluster.enabled && d.cfg.cluster.role === :collector
             publish_global_policy!(d.cluster, "global_ban", pipe.name, canon_ip, 1.0, "collector_manual_ban"; now_ts=now_ts)
         end
         return Dict{String,Any}(
             "ok" => true,
+            "tenant_id" => tid,
             "service" => String(pipe.name),
             "ip" => canon_ip,
             "action" => String(final_dec.action),
@@ -774,15 +997,21 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
         !ok_s && return Dict{String,Any}("ok" => false, "error" => err_s)
         now_ts = Float64(get(req, "now_ts", time()))
 
+        tid = lowercase(strip(string(get(req, "tenant", DEFAULT_TENANT))))
+        (isempty(tid) || tid == "*") && (tid = DEFAULT_TENANT)
         intel_ctx = evaluate_intel(d.geoip, d.intel, canon_ip; is_bad_event=false)
-        target_svcs = svc_filter === nothing ? d.service_order : [svc_filter]
+        avail_svcs = tid == DEFAULT_TENANT ? d.service_order : Symbol[s for ((t, s), _) in d.tenant_pipelines if t == tid]
+        target_svcs = svc_filter === nothing ? avail_svcs : [svc_filter]
         svc_reports = Dict{String,Any}()
         for s in target_svcs
-            svc_reports[String(s)] = _explain_service_ip(d, d.pipelines[s], canon_ip, intel_ctx, now_ts)
+            pipe = get(d.tenant_pipelines, (tid, s), nothing)
+            pipe === nothing && continue
+            svc_reports[String(s)] = _explain_service_ip(d, pipe, canon_ip, intel_ctx, now_ts)
         end
 
         return Dict{String,Any}(
             "ok" => true,
+            "tenant_id" => tid,
             "ip" => canon_ip,
             "subnet" => something(subnet_cidr_for(canon_ip), ""),
             "intel" => Dict{String,Any}(
@@ -812,6 +1041,22 @@ function handle_control_command!(d::MLBanDaemon, req::Dict{String,Any})::Dict{St
         st = cluster_status_dict(d.cluster)
         st["ok"] = true
         return st
+    elseif cmd == "tenants"
+        return Dict{String,Any}("ok" => true, "tenants" => fetch_tenants(d.storage))
+    elseif cmd == "plugins"
+        return Dict{String,Any}("ok" => true, "plugins" => list_plugins(d.plugins))
+    elseif cmd == "plugins-reload"
+        ld = reload_plugins!(d.plugins)
+        update_plugins_gauge!(d.metrics, length(ld))
+        record_audit!(d.audit, "cli", :admin, "plugins_reload", "plugins", "all", "ok")
+        return Dict{String,Any}("ok" => true, "count" => length(ld), "plugins" => list_plugins(d.plugins))
+    elseif cmd == "audit-verify"
+        return verify_audit_chain(d.audit)
+    elseif cmd == "audit-recent"
+        lim = clamp(Int(get(req, "limit", 20)), 1, 500)
+        tid = strip(string(get(req, "tenant", "")))
+        tfilt = (isempty(tid) || tid == "*") ? nothing : tid
+        return Dict{String,Any}("ok" => true, "entries" => fetch_audit_entries(d.audit; tenant_id=tfilt, limit=lim))
     elseif cmd == "crowdsec-status"
         ok_s, svc_filter, err_s = _resolve_service_arg(d, get(req, "service", nothing); allow_all=true)
         !ok_s && return Dict{String,Any}("ok" => false, "error" => err_s)
@@ -865,15 +1110,14 @@ function start_daemon!(d::MLBanDaemon)
         push!(d.tasks, intel_init)
     end
 
-    for svc in d.service_order
-        pipe = d.pipelines[svc]
+    for ((tid, svc), pipe) in d.tenant_pipelines
         for ft in pipe.file_tailers
-            tsk = @async tail_loop!(ft, line -> process_log_line!(d, svc, line), d.running)
+            tsk = @async tail_loop!(ft, line -> process_log_line!(d, svc, line; tenant_id=tid), d.running)
             push!(d.tasks, tsk)
         end
         if pipe.journal_tailer !== nothing
             jt = pipe.journal_tailer
-            tsk = @async journal_loop!(jt, line -> process_log_line!(d, svc, line), d.running)
+            tsk = @async journal_loop!(jt, line -> process_log_line!(d, svc, line; tenant_id=tid), d.running)
             push!(d.tasks, tsk)
         end
     end

@@ -1,7 +1,7 @@
 name = "MLBan"
 uuid = "7a4e8c12-9b3d-4f6a-8c21-5e9f0a3b2d14"
 authors = ["MLBan Contributors"]
-version = "0.3.0"
+version = "1.0.0"
 
 [deps]
 DBInterface = "a10d1c49-ce27-4219-8d33-6db1a4562965"

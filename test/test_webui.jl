@@ -48,7 +48,7 @@ end
             handle_control_command!(d, Dict{String,Any}("cmd" => "ban", "service" => "ssh", "ip" => "203.0.113.90"))
 
             st_html, html = _webui_http("GET", "$(base)/")
-            @test st_html == 200 && occursin("MLBan v0.3.0", html)
+            @test st_html == 200 && occursin("MLBan v1.0.0", html)
 
             st_ov, ov_s = _webui_http("GET", "$(base)/api/v1/overview")
             @test st_ov == 200

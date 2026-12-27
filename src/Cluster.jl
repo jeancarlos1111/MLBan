@@ -246,10 +246,10 @@ function _parse_wire_fv(raw_feats)::FeatureVector
 end
 
 function handle_collector_sync!(cm::ClusterManager, req::AbstractDict; now_ts::Float64=time())::Dict{String,Any}
-    node_id = strip(string(get(req, "node_id", "")))
+    node_id = String(strip(string(get(req, "node_id", ""))))
     isempty(node_id) && return Dict{String,Any}("ok" => false, "error" => "missing node_id")
-    hostname = strip(string(get(req, "hostname", node_id)))
-    version = strip(string(get(req, "version", CLUSTER_PROTOCOL_VERSION)))
+    hostname = String(strip(string(get(req, "hostname", node_id))))
+    version = String(strip(string(get(req, "version", CLUSTER_PROTOCOL_VERSION))))
     uptime = Float64(get(req, "uptime_sec", 0.0))
     summary = get(req, "summary", Dict{String,Any}())
     status_json = JSON3.write(summary)
@@ -260,8 +260,8 @@ function handle_collector_sync!(cm::ClusterManager, req::AbstractDict; now_ts::F
     n_prom = 0
     for d in get(req, "decisions", Any[])
         d isa AbstractDict || continue
-        svc_s = lowercase(strip(string(get(d, "service", ""))))
-        ip_s = strip(string(get(d, "ip", "")))
+        svc_s = String(lowercase(strip(string(get(d, "service", "")))))
+        ip_s = String(strip(string(get(d, "ip", ""))))
         (isempty(svc_s) || isempty(ip_s)) && continue
         fv = _parse_wire_fv(get(d, "features", nothing))
         sup_raw = get(d, "score_sup", nothing)

@@ -24,6 +24,9 @@ include("Actuator.jl")
 include("ControlSocket.jl")
 include("Metrics.jl")
 include("Cluster.jl")
+include("Audit.jl")
+include("Plugins.jl")
+include("RestAPI.jl")
 include("WebUI.jl")
 include("Daemon.jl")
 include("CLI.jl")
@@ -50,14 +53,18 @@ using .Actuator
 using .ControlSocket
 using .Metrics
 using .Cluster
+using .Audit
+using .Plugins
+using .RestAPI
 using .WebUI
 using .Daemon
 using .CLI
 
 export Types, GeoIP, ThreatIntel, Alerts, CrowdSec, Config, Tailer, Parser, Features, SubnetAggregator, TrainingBuffer,
        IsolationForest, SupervisedModel, SequenceModel, RobustDetector, SubnetDetector, HybridEngine, Storage, Actuator,
-       ControlSocket, Metrics, Cluster, WebUI, Daemon, CLI,
+       ControlSocket, Metrics, Cluster, Audit, Plugins, RestAPI, WebUI, Daemon, CLI,
        MLBanConfig, ServiceConfig, CrowdSecConfig, ClusterConfig, WebUIConfig,
+       TenantConfig, APIKeyConfig, EnterpriseConfig, PluginsConfig,
        load_config, default_config, default_service_config, enabled_services,
        ServicePipeline, MLBanDaemon, start_daemon!, stop_daemon!, process_log_line!,
        run_cli, run_daemon
@@ -216,6 +223,10 @@ end
         CLI.parse_cli_args(["alert-test"])
         CLI.parse_cli_args(["crowdsec-status"])
         CLI.parse_cli_args(["cluster-status"])
+        CLI.parse_cli_args(["tenants"])
+        CLI.parse_cli_args(["plugins"])
+        CLI.parse_cli_args(["audit-verify"])
+        RestAPI.build_openapi_spec()
 
         pc_svcs = Dict{Symbol,ServiceConfig}()
         for s in (:http, :ssh, :smtp, :ftp, :vpn)

@@ -157,6 +157,17 @@ host = "127.0.0.1"
 port = 9180
 allow_actions = false
 
+[enterprise]
+enabled = false
+audit_enabled = true
+require_rbac = false
+api_rate_limit_per_min = 300
+
+[plugins]
+enabled = true
+plugins_dir = "/tmp/mlban_plugins"
+allow_julia_plugins = false
+
 [intel]
 enabled = true
 mode = "hybrid"

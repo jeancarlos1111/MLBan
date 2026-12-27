@@ -2,7 +2,7 @@ module Types
 
 using Sockets
 
-export SUPPORTED_SERVICES, NUM_FEATURES, NUM_ROBUST, SEQ_DIM,
+export SUPPORTED_SERVICES, NUM_FEATURES, NUM_ROBUST, SEQ_DIM, DEFAULT_TENANT,
        HTTP_FEATURE_NAMES, SSH_FEATURE_NAMES, SMTP_FEATURE_NAMES, FTP_FEATURE_NAMES, VPN_FEATURE_NAMES,
        FEATURE_NAMES, SERVICE_FEATURE_NAMES, feature_names_for,
        LogEntry, SSHEvent, SMTPEvent, FTPEvent, VPNEvent, ServiceEvent,
@@ -14,6 +14,7 @@ const SUPPORTED_SERVICES = (:http, :ssh, :smtp, :ftp, :vpn)
 const NUM_FEATURES = 16
 const NUM_ROBUST = 8
 const SEQ_DIM = 8
+const DEFAULT_TENANT = "default"
 
 const HTTP_FEATURE_NAMES = (
     :req_rate_10s,
@@ -265,6 +266,29 @@ struct Decision
     intel_feeds::String
     score_seq::Float32       # NaN32 when sequence model is not active
     node_id::String
+    tenant_id::String
+end
+
+function Decision(
+    service::Symbol,
+    ip::String,
+    timestamp::Float64,
+    score_if::Float32,
+    score_sup::Float32,
+    score_final::Float32,
+    threshold_used::Float32,
+    action::Symbol,
+    reason::String,
+    features::FeatureVector,
+    robust::RobustSignals,
+    member::Symbol,
+    country::String,
+    asn::UInt32,
+    intel_feeds::String,
+    score_seq::Float32,
+    node_id::String,
+)
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, country, asn, intel_feeds, score_seq, node_id, DEFAULT_TENANT)
 end
 
 function Decision(
@@ -284,7 +308,7 @@ function Decision(
     asn::UInt32,
     intel_feeds::String,
 )
-    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, country, asn, intel_feeds, NaN32, "")
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, country, asn, intel_feeds, NaN32, "", DEFAULT_TENANT)
 end
 
 function Decision(
@@ -301,7 +325,7 @@ function Decision(
     robust::RobustSignals,
     member::Symbol,
 )
-    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, "", UInt32(0), "", NaN32, "")
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, robust, member, "", UInt32(0), "", NaN32, "", DEFAULT_TENANT)
 end
 
 function Decision(
@@ -316,7 +340,7 @@ function Decision(
     reason::String,
     features::FeatureVector,
 )
-    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, ZERO_ROBUST, :hybrid, "", UInt32(0), "", NaN32, "")
+    return Decision(service, ip, timestamp, score_if, score_sup, score_final, threshold_used, action, reason, features, ZERO_ROBUST, :hybrid, "", UInt32(0), "", NaN32, "", DEFAULT_TENANT)
 end
 
 """

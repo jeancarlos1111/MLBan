@@ -268,6 +268,51 @@ allow_actions = false             # Keep false for read-only; true requires admi
 admin_token = ""                  # Or set MLBAN_WEBUI_ADMIN_TOKEN env var
 
 # ---------------------------------------------------------------------------
+# Enterprise Mode: Tamper-Evident Audit Log (SHA-256 Chain) & Scoped RBAC
+# ---------------------------------------------------------------------------
+[enterprise]
+enabled = false
+audit_enabled = true              # Hash-chained audit log in SQLite (verify via `mlban audit-verify`)
+audit_hmac_secret = ""            # Optional HMAC-SHA256 secret (or MLBAN_AUDIT_SECRET env var)
+audit_retention_days = 365
+require_rbac = false              # Set true to require API keys even for read endpoints
+api_rate_limit_per_min = 120
+
+# Example RBAC API Keys (roles: viewer | operator | auditor | admin):
+# [[enterprise.api_keys]]
+# id = "ops-1"
+# name = "soc-operator"
+# token_env = "MLBAN_OPS_API_KEY"
+# role = "operator"
+# tenant_id = "*"                 # Or scope to a single tenant e.g. "acme"
+
+# ---------------------------------------------------------------------------
+# Community Plugins (Declarative TOML + Opt-In SHA-256 Allowlisted Julia)
+# ---------------------------------------------------------------------------
+[plugins]
+enabled = false
+plugins_dir = "plugins"
+allow_julia_plugins = false       # Must remain false unless verifying plugin SHA-256 below
+http_timeout_sec = 2.0
+
+# [plugins.allowed_sha256]
+# my-custom-plugin = "<64-char-hex-sha256-of-plugin.jl>"
+
+# ---------------------------------------------------------------------------
+# Multi-Tenancy Example (uncomment to isolate logs, models & whitelists)
+# ---------------------------------------------------------------------------
+# [tenants.acme]
+# display_name = "Acme Corp"
+# enabled = true
+# max_bans_per_minute = 30
+# whitelist = ["127.0.0.1/8", "10.10.0.0/16"]
+#
+# [tenants.acme.services.http]
+# enabled = true
+# paths = ["/var/log/nginx/acme_access.log"]
+# format = "auto"
+
+# ---------------------------------------------------------------------------
 # GeoIP (Pure-Julia .mmdb reader: MaxMind GeoLite2 / DB-IP Lite)
 # ---------------------------------------------------------------------------
 [geoip]

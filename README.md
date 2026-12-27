@@ -1,6 +1,6 @@
 # MLBan — Detección Inteligente Multi-Servicio (`HTTP` + `SSH` + `SMTP` + `FTP` + `VPN`) en Julia para `fail2ban` y `CrowdSec` (Cloudflare CDN)
 
-**MLBan** (`v0.3.0`) es un daemon ligero de Machine Learning escrito 100% en **Julia** que se integra nativamente con **`fail2ban`** y **`CrowdSec` Local API (LAPI)** para detectar y mitigar ataques sofisticados y de baja velocidad (*low-and-slow*) sobre **HTTP/HTTPS** (Nginx, Apache, Caddy), **SSH** (OpenSSH), **SMTP/Correo** (Postfix + Dovecot), **FTP** (vsftpd, ProFTPD, Pure-FTPd) y **VPN** (OpenVPN + WireGuard) en tiempo real con una latencia mediana de **~0.15 ms** por evaluación. Incluye **modelos secuenciales (`GRU`/`LSTM`) 100% Julia**, **arquitectura multi-host (`agent` + `collector`)** y **UI Web embebida de observabilidad**.
+**MLBan** (`v1.0.0`) es un daemon ligero de Machine Learning escrito 100% en **Julia** que se integra nativamente con **`fail2ban`** y **`CrowdSec` Local API (LAPI)** para detectar y mitigar ataques sofisticados y de baja velocidad (*low-and-slow*) sobre **HTTP/HTTPS** (Nginx, Apache, Caddy), **SSH** (OpenSSH), **SMTP/Correo** (Postfix + Dovecot), **FTP** (vsftpd, ProFTPD, Pure-FTPd) y **VPN** (OpenVPN + WireGuard) en tiempo real con una latencia mediana de **~0.15 ms** por evaluación. Incluye **modelos secuenciales (`GRU`/`LSTM`) 100% Julia**, **arquitectura multi-host (`agent` + `collector`)**, **API REST v1 + OpenAPI 3.1**, **Dashboard SVG con gráficos**, **multi-tenancy**, **plugins comunitarios** y **modo enterprise con auditoría SHA-256 + RBAC**.
 
 En lugar de reemplazar tu firewall local o tu CDN, **MLBan opera pipelines ML aislados por servicio**: analiza el comportamiento estadístico y temporal de cada IP sobre ventanas deslizantes adaptadas a cada protocolo, aplica bloqueos en el host Debian (`fail2ban` o `crowdsec-firewall-bouncer`) **y/o en el borde CDN de Cloudflare (`crowdsec-cloudflare-bouncer`, con soporte para `ban` duro o desafío Turnstile `captcha`)**, y **aprende automáticamente de los desbaneos del administrador** (Feedback Loop bidireccional).
 
@@ -12,10 +12,11 @@ En lugar de reemplazar tu firewall local o tu CDN, **MLBan opera pipelines ML ai
 2. [Beneficios Clave](#beneficios-clave)
 3. [¿Por qué Julia y no Python o Rust?](#por-qué-julia-y-no-python-o-rust)
 4. [Arquitectura Multi-Servicio](#arquitectura-multi-servicio)
-5. [Inicio Rápido y Pruebas en Docker Aislado](#inicio-rápido-y-pruebas-en-docker-aislado)
-6. [Uso del CLI (`mlban`) y Daemon (`mlband`)](#uso-del-cli-mlban-y-daemon-mlband)
-7. [Documentación Detallada](#documentación-detallada)
-8. [Estructura del Proyecto](#estructura-del-proyecto)
+5. [Capturas de la Web UI (v1.0.0)](#capturas-de-la-web-ui-v100)
+6. [Inicio Rápido y Pruebas en Docker Aislado](#inicio-rápido-y-pruebas-en-docker-aislado)
+7. [Uso del CLI (`mlban`) y Daemon (`mlband`)](#uso-del-cli-mlban-y-daemon-mlband)
+8. [Documentación Detallada](#documentación-detallada)
+9. [Estructura del Proyecto](#estructura-del-proyecto)
 
 ---
 
@@ -42,7 +43,11 @@ En lugar de reemplazar tu firewall local o tu CDN, **MLBan opera pipelines ML ai
 - **Feedback Loop inteligente sin envenenamiento por expiración:** Distingue determinísticamente entre un desbaneo manual del administrador (`mlban unban`, `fail2ban-client unbanip` o `cscli decisions delete` → etiqueta **Falso Positivo** + inmunidad 1 h) y la **expiración natural de `bantime`** (ignorada para nunca etiquetar ataques reales expirados como falsos positivos).
 - **Modelos Secuenciales (`GRU` / `LSTM`) 100% Julia (`SequenceModel.jl`):** 5.º miembro del ensemble sobre secuencias ordenadas de `CompactEvent` ($T \le 24$, $D = 8$, `0 allocs` en inferencia vía `LinearAlgebra`/BLAS sin dependencias externas), entrenado con BPTT analítico + AdamW para detectar ataques temporales evasivos (dilución alternada `ok/fail`, cadencia IAT bimodal y escalado multi-etapa).
 - **Arquitectura Multi-Host (`agent` + `collector` en `Cluster.jl`):** Inferencia y bloqueo en el borde (`agent`) con sincronización asíncrona firmada con HMAC-SHA256 hacia un `collector` central, propagación de baneos globales (*fleet-wide bans*), desbaneos FP y aprendizaje compartido entre hosts.
-- **UI Web Simple de Observabilidad (`WebUI.jl`, `:9180`):** Dashboard SPA embebido (0 dependencias JS externas), **read-only por defecto** en loopback, con tarjetas por servicio, serie temporal SVG, tabla filtrable de decisiones, vista de nodos del cluster, `Explain IP` forense en vivo y acciones administrativas opcionales protegidas por Bearer Token.
+- **UI Web & Dashboard SVG con Gráficos (`WebUI.jl`, `:9180`):** Dashboard SPA embebido (0 dependencias JS externas, 100% offline), **read-only por defecto** en loopback, con 4 gráficos SVG interactivos (timeline multi-servicio apilada, donut de miembros del ensemble, barras Top GeoIP e histograma de scores), selector de tenant, visor de auditoría con verificación criptográfica, gestor de plugins y acciones administrativas protegidas por Bearer Token / API Key.
+- **API REST v1 Completa (`RestAPI.jl` + OpenAPI 3.1):** CRUD versionado para bans, whitelists dinámicas, tenants, plugins, analítica y auditoría (`GET /api/v1/openapi.json`), paginación y rate-limiting deslizante (`429 Too Many Requests`).
+- **Multi-Tenancy Lógico (`[tenants.<id>]`):** Pipelines, modelos (`hybrid_<tenant>_<service>.jls`), whitelists, SQLite y alcance de API Keys aislados por `tenant_id` (retrocompatible con `"default"`).
+- **Plugins Comunitarios (`Plugins.jl`):** Manifiestos declarativos `plugin.toml` (`parser`, `enricher` CIDR/HTTP, `actuator` webhook) y módulos `.jl` opt-in verificados por **SHA-256 allowlist** antes de cargar.
+- **Modo Enterprise y Auditoría Tamper-Evident (`Audit.jl`):** Log de auditoría encadenado con **SHA-256** (HMAC opcional) verificable vía `mlban audit-verify` / `GET /api/v1/audit/verify`, exportación **JSONL / CSV / CEF** para SIEM y **RBAC** (`viewer`, `operator`, `auditor`, `admin`).
 - **Binarios nativos standalone sin Julia en producción:** Distribución por defecto como binarios compilados (`mlban` + `mlband` vía `PackageCompiler.create_app`, `linux-x86_64` y `linux-aarch64`) con arranque sin cold-start JIT; ejecución desde código fuente con Julia disponible como modo opcional de desarrollo.
 
 ---
@@ -109,7 +114,7 @@ flowchart LR
 
 ## Inicio Rápido y Pruebas en Docker Aislado
 
-Para ejecutar los **800 tests unitarios y de regresión**, el benchmark de latencia (`< 1 ms`, `0 bytes` en Isolation Forest y `GRU`/`LSTM`) y la prueba **End-to-End real con Nginx + OpenSSH + Postfix/Dovecot + vsftpd + OpenVPN/WireGuard + 5 jails reales en `fail2ban` + endpoint CrowdSec LAPI + Web UI (`:9180`) + CLI 100% Julia** sin instalar nada ni modificar tu máquina de desarrollo:
+Para ejecutar los **896 tests unitarios y de regresión**, el benchmark de latencia (`~0.1516 ms` mediana, `0 bytes` en Isolation Forest y `GRU`/`LSTM`) y la prueba **End-to-End real con Nginx + OpenSSH + Postfix/Dovecot + vsftpd + OpenVPN/WireGuard + 5 jails reales en `fail2ban` + endpoint CrowdSec LAPI + REST API v1 / OpenAPI 3.1 + Dashboard SVG 4 gráficos (`:9180`) + Audit Chain + CLI 100% Julia** sin instalar nada ni modificar tu máquina de desarrollo:
 
 ```bash
 docker compose -f docker-compose.test.yml run --rm --build mlban-test
@@ -161,7 +166,35 @@ mlban cluster-status
 # Banear o desbanear propagando política global a toda la flota (en collector)
 mlban ban 203.0.113.99 --service vpn --global
 mlban unban 198.51.100.42 --service vpn --global
+
+# Multi-tenancy, plugins comunitarios y auditoría enterprise (v1.0.0)
+mlban tenants
+mlban plugins
+mlban plugins-reload
+mlban audit-verify
+mlban audit-recent 20 --tenant default
 ```
+
+---
+
+## Capturas de la Web UI (`v1.0.0`)
+
+Dashboard SPA embebido en `:9180` (**0 dependencias JS externas**, SVG nativo, read-only por defecto y acciones/auditoría protegidas por API Key RBAC):
+
+### Overview y Gráficos SVG Interactivos
+KPIs en vivo, timeline apilada multi-servicio (`http`, `ssh`, `smtp`, `ftp`, `vpn`), donut de miembros del ensemble (`hybrid`, `sequence`, `robust`, `subnet`, `vote`, `intel`, `cluster`), Top GeoIP, histograma de scores y estado de los 5 servicios.
+
+![Dashboard Overview y Gráficos SVG](docs/images/webui-overview.png)
+
+### Tabla de Decisiones Multi-Servicio
+Historial paginado y filtrable por servicio, acción y nodo del cluster, con scores `[IF / Sup / Seq / Final]`, GeoIP/ASN y razón forense.
+
+![Tabla de Decisiones Multi-Servicio](docs/images/webui-decisions.png)
+
+### Auditoría Enterprise SHA-256
+Log inmutable encadenado criptográficamente con verificación de integridad (`VALID`), exportación `JSONL`/`CSV`/`CEF` y trazabilidad por rol y tenant.
+
+![Auditoría Enterprise SHA-256](docs/images/webui-audit.png)
 
 ---
 

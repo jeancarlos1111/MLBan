@@ -9,11 +9,11 @@ const DEFAULT_SOCKET_FALLBACK = "/tmp/mlban.sock"
 
 function _usage_text()::String
     return """
-    Usage: mlban [--socket PATH] <command> [args] [--service http|ssh|smtp|ftp|vpn|all]
+    Usage: mlban [--socket PATH] <command> [args] [--service http|ssh|smtp|ftp|vpn|all] [--tenant ID]
 
     Commands:
       ping                              Check daemon liveness
-      status [--service S]              Show global and per-service metrics
+      status [--service S] [--tenant T] Show global and per-service metrics
       recent [N] [--service S]          List last N ban/dry_ban decisions (default 20)
       explain <IP> [--service S] [--json]
                                         Forensic breakdown of IP (GeoIP, Threat Intel, features, scores, history)
@@ -26,6 +26,11 @@ function _usage_text()::String
       alert-test                        Send a test alert to configured Telegram/Webhook channels
       crowdsec-status [--service S]     Verify CrowdSec LAPI connectivity, JWT auth & per-service remediation
       cluster-status                    Show multi-host cluster role, sync state, and connected nodes
+      tenants                           List configured and persisted tenants
+      plugins                           List community plugins and status
+      plugins-reload                    Reload community plugins from disk
+      audit-verify                      Verify enterprise SHA-256 audit log hash chain
+      audit-recent [N] [--tenant T]     List last N immutable audit records
       metrics [--raw]                   Dump Prometheus metrics via Unix socket (--raw prints plain exposition text)
     """
 end
@@ -40,6 +45,7 @@ function parse_cli_args(
 )::Tuple{String,Dict{String,Any}}
     sock_path = String(default_socket)
     service::Union{String,Nothing} = nothing
+    tenant::Union{String,Nothing} = nothing
     force = false
     raw_out = false
     json_out = false
@@ -63,6 +69,13 @@ function parse_cli_args(
             i += 2
         elseif startswith(tok, "--service=")
             service = String(SubString(tok, 11))
+            i += 1
+        elseif tok == "-T" || tok == "--tenant"
+            i < n || throw(ArgumentError("Missing value for $tok"))
+            tenant = String(args[i + 1])
+            i += 2
+        elseif startswith(tok, "--tenant=")
+            tenant = String(SubString(tok, 10))
             i += 1
         elseif tok == "-f" || tok == "--force"
             force = true
@@ -102,13 +115,26 @@ function parse_cli_args(
     end
     payload = Dict{String,Any}("cmd" => cmd)
 
-    if cmd == "ping" || cmd == "intel-reload" || cmd == "alert-test" || cmd == "cluster-status"
+    if cmd == "ping" || cmd == "intel-reload" || cmd == "alert-test" || cmd == "cluster-status" ||
+       cmd == "tenants" || cmd == "plugins" || cmd == "plugins-reload" || cmd == "audit-verify"
+        return (sock_path, payload)
+    elseif cmd == "audit-recent"
+        lim = if length(positionals) >= 2
+            v = tryparse(Int, positionals[2])
+            v === nothing && throw(ArgumentError("Invalid limit for 'audit-recent': $(positionals[2])"))
+            v
+        else
+            20
+        end
+        payload["limit"] = lim
+        tenant !== nothing && (payload["tenant"] = tenant)
         return (sock_path, payload)
     elseif cmd == "metrics"
         raw_out && (payload["raw"] = true)
         return (sock_path, payload)
     elseif cmd == "status" || cmd == "crowdsec-status"
         payload["service"] = something(service, "all")
+        tenant !== nothing && (payload["tenant"] = tenant)
         return (sock_path, payload)
     elseif cmd == "retrain"
         payload["service"] = something(service, "all")
@@ -144,6 +170,7 @@ function parse_cli_args(
         (service === nothing || isempty(strip(service))) && throw(ArgumentError("'$cmd' requires --service <http|ssh|smtp|ftp|vpn>"))
         payload["ip"] = positionals[2]
         payload["service"] = service
+        tenant !== nothing && (payload["tenant"] = tenant)
         global_flag && (payload["global"] = true)
         return (sock_path, payload)
     else
